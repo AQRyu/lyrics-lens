@@ -1,0 +1,6 @@
+{
+  "name": "LyricLens",
+  "description": "Synced multilingual lyrics studio and Chrome MV3 extension with batch AI pronunciation/translation and live audio transcription.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

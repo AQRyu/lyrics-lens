@@ -1,0 +1,181 @@
+import type { AnnotatedLine, AnnotatedTrack, LrcLine } from './types.ts';
+
+const TIMESTAMP_REGEX = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+
+/**
+ * Parses standard timestamped .lrc text into sorted millisecond-indexed lyric lines.
+ * Supports multi-timestamp lines like [00:12.00][01:20.50]Chorus line.
+ */
+export function parseLrc(lrcText: string): LrcLine[] {
+  const results: LrcLine[] = [];
+  const rawLines = lrcText.split(/\r?\n/);
+
+  for (const rawLine of rawLines) {
+    const timestamps: number[] = [];
+    let match: RegExpExecArray | null;
+    TIMESTAMP_REGEX.lastIndex = 0;
+
+    while ((match = TIMESTAMP_REGEX.exec(rawLine)) !== null) {
+      const minutes = parseInt(match[1], 10);
+      const seconds = parseInt(match[2], 10);
+      const fracStr = match[3] ?? '0';
+      const millis =
+        fracStr.length === 1
+          ? parseInt(fracStr, 10) * 100
+          : fracStr.length === 2
+            ? parseInt(fracStr, 10) * 10
+            : parseInt(fracStr.slice(0, 3), 10);
+      timestamps.push((minutes * 60 + seconds) * 1000 + millis);
+    }
+
+    if (timestamps.length === 0) continue;
+
+    const text = rawLine.replace(TIMESTAMP_REGEX, '').trim();
+    if (!text) continue;
+
+    for (const startTimeMs of timestamps) {
+      results.push({ startTimeMs, original: text });
+    }
+  }
+
+  return results.sort((a, b) => a.startTimeMs - b.startTimeMs);
+}
+
+/**
+ * Formats milliseconds into tabular MM:SS.cc display format.
+ */
+export function formatTimestamp(ms: number, includeCentiseconds = false): string {
+  const safeMs = Math.max(0, Math.round(ms));
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const centiseconds = Math.floor((safeMs % 1000) / 10);
+
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  if (!includeCentiseconds) return `${mm}:${ss}`;
+  const cc = String(centiseconds).padStart(2, '0');
+  return `${mm}:${ss}.${cc}`;
+}
+
+/**
+ * Binary search for the active lyric line given playback time + manual offset.
+ */
+export function findActiveLineIndex(
+  lines: Array<{ startTimeMs: number }>,
+  currentTimeMs: number,
+  offsetMs = 0
+): number {
+  if (lines.length === 0) return -1;
+  const adjusted = currentTimeMs + offsetMs;
+  if (adjusted < lines[0].startTimeMs) return -1;
+
+  let low = 0;
+  let high = lines.length - 1;
+  let result = 0;
+
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (lines[mid].startTimeMs <= adjusted) {
+      result = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return result;
+}
+
+/**
+ * Cleans noisy YouTube / music video titles into artist + track pairs for LRCLIB lookups.
+ * Example: "Jay Chou - 告白氣球 (Love Confession) [Official MV] 4K" -> { artist: "Jay Chou", title: "告白氣球" }
+ */
+export function cleanVideoTitle(rawTitle: string): { artist: string; title: string; query: string } {
+  const cleaned = rawTitle
+    .replace(/\s*[\[\(【（][^\]\)】）]*(official|mv|music\s*video|lyric|lyrics|audio|hd|4k|live|ver\.?|version|sub|eng|cc|feat\.?|ft\.?)[^\]\)】）]*[\]\)】）]/gi, '')
+    .replace(/\s*-\s*YouTube$/i, '')
+    .replace(/\s*\|\s*.*$/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const separators = [' - ', ' – ', ' — ', ' : ', ' 「', ' 《'];
+  for (const sep of separators) {
+    const idx = cleaned.indexOf(sep);
+    if (idx > 0) {
+      const artist = cleaned.slice(0, idx).trim();
+      const title = cleaned
+        .slice(idx + sep.length)
+        .replace(/[」》]+$/, '')
+        .trim();
+      if (artist && title) {
+        return { artist, title, query: `${artist} ${title}` };
+      }
+    }
+  }
+
+  return { artist: '', title: cleaned || rawTitle.trim(), query: cleaned || rawTitle.trim() };
+}
+
+export function buildCacheKey(videoId: string, targetLanguage: string): string {
+  const normalizedId = videoId.trim().toLowerCase();
+  const normalizedLang = targetLanguage.trim().toLowerCase();
+  return `lyriclens:v1:${normalizedId}:${normalizedLang}`;
+}
+
+export type ExportFormat = 'txt' | 'md' | 'lrc';
+
+export function exportTranscript(track: AnnotatedTrack | null, lines: AnnotatedLine[], format: ExportFormat): string {
+  const title = track?.title || 'Live LyricLens Session';
+  const artist = track?.artist ? ` — ${track.artist}` : '';
+
+  if (format === 'lrc') {
+    const header = [
+      `[ti:${title}]`,
+      track?.artist ? `[ar:${track.artist}]` : null,
+      `[by:LyricLens (${track?.detectedLanguage || 'Auto'} -> ${track?.targetLanguage || 'English'})]`,
+      '',
+    ]
+      .filter((l) => l !== null)
+      .join('\n');
+
+    const body = lines
+      .map((line) => {
+        const ts = `[${formatTimestamp(line.startTimeMs, true)}]`;
+        const parts = [line.original];
+        if (line.pronunciation) parts.push(`(${line.pronunciation})`);
+        if (line.translation) parts.push(`— ${line.translation}`);
+        return `${ts} ${parts.join(' ')}`;
+      })
+      .join('\n');
+
+    return `${header}${body}`;
+  }
+
+  if (format === 'md') {
+    const meta = track
+      ? `> Detected: **${track.detectedLanguage}** (${track.pronunciationSystem}) · Target: **${track.targetLanguage}**\n\n`
+      : '';
+    const body = lines
+      .map((line) => {
+        const ts = `\`${formatTimestamp(line.startTimeMs)}\``;
+        const rows = [`${ts} **${line.original}**`];
+        if (line.pronunciation) rows.push(`  *${line.pronunciation}*`);
+        if (line.translation) rows.push(`  ${line.translation}`);
+        return rows.join('\n');
+      })
+      .join('\n\n');
+    return `# ${title}${artist}\n\n${meta}${body}\n`;
+  }
+
+  const header = `${title}${artist}\n${'='.repeat(Math.min(60, (title + artist).length))}\n\n`;
+  const body = lines
+    .map((line) => {
+      const ts = `[${formatTimestamp(line.startTimeMs)}]`;
+      const rows = [`${ts} ${line.original}`];
+      if (line.pronunciation) rows.push(`        ${line.pronunciation}`);
+      if (line.translation) rows.push(`        ${line.translation}`);
+      return rows.join('\n');
+    })
+    .join('\n\n');
+  return `${header}${body}\n`;
+}

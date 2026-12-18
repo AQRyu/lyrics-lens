@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LyricLens Extension</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        width: 340px;
+        background: #0b0d11;
+        color: #f1f3f7;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 13px;
+      }
+      .wrap {
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .header {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        padding-bottom: 10px;
+      }
+      .brand {
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .meta {
+        font-size: 11px;
+        color: #8e96a8;
+      }
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      label {
+        font-size: 11.5px;
+        color: #94a0b8;
+        font-weight: 500;
+      }
+      input,
+      select {
+        width: 100%;
+        height: 34px;
+        background: #12151c;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 7px;
+        padding: 0 10px;
+        color: #f1f3f7;
+        font-size: 12.5px;
+        outline: none;
+      }
+      input:focus,
+      select:focus {
+        border-color: rgba(245, 158, 11, 0.65);
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+      }
+      button {
+        height: 36px;
+        border-radius: 7px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #171b24;
+        color: #e2e8f0;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        padding: 0 12px;
+        white-space: nowrap;
+      }
+      button:hover {
+        background: #1f2532;
+      }
+      .btn-primary {
+        background: #f59e0b;
+        border-color: #f59e0b;
+        color: #0b0d11;
+      }
+      .btn-primary:hover {
+        background: #fbbf24;
+      }
+      .btn-danger {
+        background: rgba(239, 68, 68, 0.16);
+        border-color: rgba(239, 68, 68, 0.4);
+        color: #fecaca;
+      }
+      .status {
+        font-size: 11.5px;
+        color: #94a0b8;
+        min-height: 16px;
+      }
+      .status.ok {
+        color: #fbbf24;
+      }
+      .status.err {
+        color: #fca5a5;
+      }
+      .divider {
+        height: 1px;
+        background: rgba(255, 255, 255, 0.08);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="header">
+        <span class="brand">LyricLens</span>
+        <span class="meta">MV3 · Synced + Live</span>
+      </div>
+
+      <div class="field">
+        <label for="apiKeyInput">Gemini API Key (stored in chrome.storage.local)</label>
+        <div class="row">
+          <input id="apiKeyInput" type="password" placeholder="AIza..." autocomplete="off" />
+          <button id="saveKeyBtn" type="button">Save</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="targetLangSelect">Translation Target Language</label>
+        <select id="targetLangSelect"></select>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <label for="songQueryInput">Mode A: Synced LRC Lookup (auto-reads tab title if blank)</label>
+        <input id="songQueryInput" type="text" placeholder="Optional: Artist - Song Title" />
+        <button id="fetchLrcBtn" class="btn-primary" type="button">
+          Fetch Synced LRC & Annotate
+        </button>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <label>Mode B: Live Tab Audio Fallback (16 kHz PCM)</label>
+        <div class="row">
+          <button id="startLiveBtn" class="btn-primary" style="flex: 1" type="button">
+            Start Live Capture
+          </button>
+          <button id="stopLiveBtn" class="btn-danger" type="button">Stop</button>
+        </div>
+      </div>
+
+      <button id="toggleOverlayBtn" type="button">Show / Hide Floating Overlay</button>
+
+      <div id="statusMsg" class="status"></div>
+    </div>
+
+    <script type="module" src="./popup.js"></script>
+  </body>
+</html>
