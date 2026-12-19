@@ -17,6 +17,7 @@ import {
   type LrclibTrack,
   type PipelineMode,
 } from '../shared/types.ts';
+import { ANNOTATION_MODELS } from '../shared/geminiSchemas.ts';
 import type { LiveAudioInputSource } from '../services/liveAudioBridge.ts';
 import { cleanVideoTitle, formatTimestamp } from '../shared/lrcParser.ts';
 
@@ -29,6 +30,8 @@ interface StudioInspectorProps {
   onArtistInputChange: (val: string) => void;
   targetLanguage: string;
   onTargetLanguageChange: (lang: string) => void;
+  modelPreference: string;
+  onModelPreferenceChange: (model: string) => void;
   isSearchingLrc: boolean;
   isAnnotating: boolean;
   lrcResults: LrclibTrack[];
@@ -57,6 +60,8 @@ export function StudioInspector({
   onArtistInputChange,
   targetLanguage,
   onTargetLanguageChange,
+  modelPreference,
+  onModelPreferenceChange,
   isSearchingLrc,
   isAnnotating,
   lrcResults,
@@ -172,6 +177,25 @@ export function StudioInspector({
             />
           </div>
         </div>
+
+        <label className="flex flex-col gap-1.5">
+          <div className="flex items-baseline justify-between">
+            <span className="text-xs font-medium text-slate-400">Gemini Annotation Model</span>
+            <span className="text-[11px] text-slate-500">Auto-failover on rate limit</span>
+          </div>
+          <select
+            value={modelPreference}
+            onChange={(e) => onModelPreferenceChange(e.target.value)}
+            className="h-9 rounded-lg border border-white/10 bg-[#0B0D11] px-2.5 text-xs font-medium text-slate-100 focus:border-amber-500/60 focus:outline-none"
+          >
+            <option value="auto">Auto (All Models · Fastest + Failover)</option>
+            {ANNOTATION_MODELS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label} · {m.badge}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
 
       {/* Mode A: Synced LRC + Batch AI Annotation */}
@@ -309,6 +333,12 @@ export function StudioInspector({
                     {wasFromCache ? 'Loaded from local cache' : 'Fresh batch · Cached'}
                   </div>
                 </div>
+                {activeTrack.usedModel && (
+                  <div className="col-span-2">
+                    <div className="text-[11px] text-slate-500">Model Used</div>
+                    <div className="mt-0.5 font-mono text-amber-300">{activeTrack.usedModel}</div>
+                  </div>
+                )}
               </div>
             ) : (
               <p className="text-xs text-slate-400">
@@ -450,7 +480,9 @@ export function StudioInspector({
               </div>
               <div>
                 <div className="text-slate-500">Context Annotator</div>
-                <div className="mt-0.5 font-mono text-slate-200">gemini-4-hydrogen (+2 lines)</div>
+                <div className="mt-0.5 font-mono text-slate-200">
+                  {modelPreference === 'auto' ? 'Auto pool (+2 lines)' : `${modelPreference} (+2 lines)`}
+                </div>
               </div>
             </div>
           </div>

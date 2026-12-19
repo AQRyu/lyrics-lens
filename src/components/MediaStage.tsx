@@ -10,18 +10,34 @@ import {
   VolumeX,
   Move,
   Music2,
+  Link2,
+  Loader2,
 } from 'lucide-react';
 import type { SampleTrack } from '../shared/types.ts';
 import type { OverlayCallbacks, OverlayState } from '../shared/shadowOverlayRenderer.ts';
 import { formatTimestamp } from '../shared/lrcParser.ts';
 import { FloatingOverlayHost } from './FloatingOverlayHost.tsx';
+import { YouTubeEmbedPlayer, type YouTubePlayerHandle } from './YouTubeEmbedPlayer.tsx';
+
+export interface ActiveYouTubeVideo {
+  videoId: string;
+  url: string;
+  title: string;
+  authorName: string;
+}
 
 interface MediaStageProps {
   activeSample: SampleTrack | null;
+  activeYouTube: ActiveYouTubeVideo | null;
+  youtubeUrlInput: string;
+  onYoutubeUrlInputChange: (val: string) => void;
+  onLoadYouTubeUrl: (url: string) => void;
+  isLoadingYouTube: boolean;
   uploadedMedia: { url: string; name: string; isVideo: boolean } | null;
   audioUrl: string | null;
   audioRef: React.RefObject<HTMLAudioElement | null>;
   videoRef: React.RefObject<HTMLVideoElement | null>;
+  ytPlayerRef: React.RefObject<YouTubePlayerHandle | null>;
   isPlaying: boolean;
   currentTimeMs: number;
   durationMs: number;
@@ -38,15 +54,22 @@ interface MediaStageProps {
   onSelectSample: (sample: SampleTrack) => void;
   onTimeUpdate: (ms: number) => void;
   onLoadedMetadata: (durationMs: number) => void;
+  onPlayingChange: (playing: boolean) => void;
   onEnded: () => void;
 }
 
 export function MediaStage({
   activeSample,
+  activeYouTube,
+  youtubeUrlInput,
+  onYoutubeUrlInputChange,
+  onLoadYouTubeUrl,
+  isLoadingYouTube,
   uploadedMedia,
   audioUrl,
   audioRef,
   videoRef,
+  ytPlayerRef,
   isPlaying,
   currentTimeMs,
   durationMs,
@@ -63,6 +86,7 @@ export function MediaStage({
   onSelectSample,
   onTimeUpdate,
   onLoadedMetadata,
+  onPlayingChange,
   onEnded,
 }: MediaStageProps) {
   const stageBoundsRef = useRef<HTMLDivElement | null>(null);
@@ -70,26 +94,65 @@ export function MediaStage({
 
   const progressPct = durationMs > 0 ? Math.min(100, (currentTimeMs / durationMs) * 100) : 0;
 
-  const stageTitle = uploadedMedia
-    ? uploadedMedia.name
-    : activeSample
-      ? `${activeSample.nativeTitle} — ${activeSample.title}`
-      : 'No media selected';
+  const stageTitle = activeYouTube
+    ? activeYouTube.title
+    : uploadedMedia
+      ? uploadedMedia.name
+      : activeSample
+        ? `${activeSample.nativeTitle} — ${activeSample.title}`
+        : 'No media selected';
 
-  const stageSubtitle = uploadedMedia
-    ? 'Local uploaded media'
-    : activeSample
-      ? `${activeSample.artist} · ${activeSample.language} · ${activeSample.pronunciationSystem}`
-      : '';
+  const stageSubtitle = activeYouTube
+    ? `YouTube · ${activeYouTube.authorName || activeYouTube.videoId}`
+    : uploadedMedia
+      ? 'Local uploaded media'
+      : activeSample
+        ? `${activeSample.artist} · ${activeSample.language} · ${activeSample.pronunciationSystem}`
+        : '';
 
   return (
     <div className="flex flex-col">
+      {/* YouTube URL Quick-Load Bar */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (youtubeUrlInput.trim()) onLoadYouTubeUrl(youtubeUrlInput.trim());
+        }}
+        className="mb-3 flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#11141B] p-2.5"
+      >
+        <Link2 className="ml-1.5 h-4 w-4 shrink-0 text-amber-400" />
+        <input
+          type="text"
+          value={youtubeUrlInput}
+          onChange={(e) => onYoutubeUrlInputChange(e.target.value)}
+          placeholder="Paste any YouTube music video URL to test live lyrics overlay..."
+          aria-label="YouTube video URL"
+          className="h-8 flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+        />
+        <button
+          type="submit"
+          disabled={isLoadingYouTube || !youtubeUrlInput.trim()}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs font-semibold text-[#0B0D11] transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
+        >
+          {isLoadingYouTube && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          Load YouTube Video
+        </button>
+      </form>
+
       {/* 16:9 Cinema Media Viewport with Floating Shadow DOM Overlay */}
       <div
         ref={stageBoundsRef}
         className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#0F1218]"
       >
-        {uploadedMedia?.isVideo ? (
+        {activeYouTube ? (
+          <YouTubeEmbedPlayer
+            ref={ytPlayerRef}
+            videoId={activeYouTube.videoId}
+            onTimeUpdate={onTimeUpdate}
+            onDurationChange={onLoadedMetadata}
+            onPlayingChange={onPlayingChange}
+          />
+        ) : uploadedMedia?.isVideo ? (
           <video
             ref={videoRef}
             src={uploadedMedia.url}
@@ -134,20 +197,22 @@ export function MediaStage({
           </>
         )}
 
-        {/* Quiet bottom-left track title overlay on video frame */}
-        <div className="pointer-events-none absolute bottom-4 left-5 right-5 flex items-end justify-between gap-4">
-          <div className="min-w-0">
-            <h2 className="truncate font-display text-lg font-semibold tracking-tight text-white">
-              {stageTitle}
-            </h2>
-            {stageSubtitle && (
-              <p className="mt-0.5 truncate text-xs text-slate-300/80">{stageSubtitle}</p>
-            )}
+        {/* Quiet bottom-left track title overlay on sample/local frames */}
+        {!activeYouTube && (
+          <div className="pointer-events-none absolute bottom-4 left-5 right-5 flex items-end justify-between gap-4">
+            <div className="min-w-0">
+              <h2 className="truncate font-display text-lg font-semibold tracking-tight text-white">
+                {stageTitle}
+              </h2>
+              {stageSubtitle && (
+                <p className="mt-0.5 truncate text-xs text-slate-300/80">{stageSubtitle}</p>
+              )}
+            </div>
+            <span className="shrink-0 font-mono text-xs tabular-nums text-slate-300/85">
+              {formatTimestamp(currentTimeMs)} / {formatTimestamp(durationMs)}
+            </span>
           </div>
-          <span className="shrink-0 font-mono text-xs tabular-nums text-slate-300/85">
-            {formatTimestamp(currentTimeMs)} / {formatTimestamp(durationMs)}
-          </span>
-        </div>
+        )}
 
         {/* Real Shadow DOM Floating Synced Lyrics Overlay */}
         <FloatingOverlayHost
@@ -260,7 +325,7 @@ export function MediaStage({
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           {samples.map((sample) => {
-            const selected = !uploadedMedia && activeSample?.id === sample.id;
+            const selected = !activeYouTube && !uploadedMedia && activeSample?.id === sample.id;
             return (
               <button
                 key={sample.id}

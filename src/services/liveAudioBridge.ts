@@ -1,4 +1,5 @@
 import { LIVE_SESSION_ROLLOVER_MS } from '../shared/geminiSchemas.ts';
+import { generateLocalPinyinLine } from '../shared/localPronunciation.ts';
 import type { AnnotatedLine, LiveSessionStatus } from '../shared/types.ts';
 import { annotateSingleLiveLine } from './apiClient.ts';
 
@@ -42,6 +43,7 @@ export class LiveAudioBridge {
   private startedAtMs = 0;
   private recentFinalLines: string[] = [];
   private targetLanguage = 'English';
+  private modelPreference = 'auto';
   private callbacks: LiveAudioBridgeCallbacks;
 
   // Keep MediaElementAudioSourceNode cached per element since createMediaElementSource can only be called once
@@ -56,6 +58,10 @@ export class LiveAudioBridge {
 
   setTargetLanguage(lang: string): void {
     this.targetLanguage = lang;
+  }
+
+  setModelPreference(model: string): void {
+    this.modelPreference = model;
   }
 
   async start(
@@ -262,12 +268,13 @@ export class LiveAudioBridge {
     const previousTwo = this.recentFinalLines.slice(-2);
     this.recentFinalLines.push(originalText);
 
-    // Emit line immediately so the overlay displays it with zero perceived latency
+    // Emit line immediately (with instant local Pinyin for Chinese) so the overlay has zero perceived latency
+    const instantPinyin = generateLocalPinyinLine(originalText);
     const baseLine: AnnotatedLine = {
       id,
       startTimeMs,
       original: originalText,
-      pronunciation: '',
+      pronunciation: instantPinyin,
       translation: '',
       isFinal: true,
     };
@@ -278,12 +285,13 @@ export class LiveAudioBridge {
         line: originalText,
         previousLines: previousTwo,
         targetLanguage: this.targetLanguage,
+        model: this.modelPreference,
       });
 
       this.callbacks.onFinalizedLine(
         {
           ...baseLine,
-          pronunciation: annotation.pronunciation,
+          pronunciation: annotation.pronunciation?.trim() || instantPinyin,
           translation: annotation.translation,
         },
         {
@@ -292,7 +300,7 @@ export class LiveAudioBridge {
         }
       );
     } catch {
-      // Keep original transcribed line visible even if annotation call fails
+      // Keep original transcribed line (and any local Pinyin) visible even if annotation call fails
     }
   }
 

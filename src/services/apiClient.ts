@@ -5,17 +5,43 @@ import type {
   SingleLineAnnotationResponse,
 } from '../shared/types.ts';
 
+export interface YouTubeOembedMeta {
+  videoId: string;
+  canonicalUrl: string;
+  title: string;
+  authorName: string;
+  thumbnailUrl: string;
+}
+
+export async function fetchYouTubeOembed(urlOrId: string): Promise<YouTubeOembedMeta> {
+  const qs = new URLSearchParams({ url: urlOrId });
+  const res = await fetch(`/api/youtube/oembed?${qs.toString()}`);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Failed to load YouTube video (${res.status})`);
+  }
+  return data;
+}
+
 export async function lookupLrclibTrack(params: {
   trackName?: string;
   artistName?: string;
   duration?: number;
   query?: string;
-}): Promise<{ match: LrclibTrack | null; candidates: LrclibTrack[] }> {
+  rawTitle?: string;
+  videoId?: string;
+}): Promise<{
+  match: LrclibTrack | null;
+  candidates: LrclibTrack[];
+  resolvedMeta?: { originalTitle: string; originalArtist: string; matchedQuery: string } | null;
+}> {
   const qs = new URLSearchParams();
   if (params.trackName) qs.set('track_name', params.trackName);
   if (params.artistName) qs.set('artist_name', params.artistName);
   if (params.duration) qs.set('duration', String(Math.round(params.duration)));
   if (params.query) qs.set('q', params.query);
+  if (params.rawTitle) qs.set('raw_title', params.rawTitle);
+  if (params.videoId) qs.set('video_id', params.videoId);
 
   const res = await fetch(`/api/lrclib/lookup?${qs.toString()}`);
   const data = await res.json();
@@ -40,11 +66,15 @@ export async function annotateLyricsBatch(params: {
   targetLanguage: string;
   trackTitle?: string;
   artist?: string;
+  model?: string;
+  signal?: AbortSignal;
 }): Promise<BatchAnnotationResponse> {
+  const { signal, ...body } = params;
   const res = await fetch('/api/annotate/batch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify(body),
+    signal,
   });
   const data = await res.json();
   if (!res.ok) {
@@ -53,10 +83,90 @@ export async function annotateLyricsBatch(params: {
   return data;
 }
 
+export async function annotateLyricsBatchStream(params: {
+  lines: LrcLine[];
+  targetLanguage: string;
+  trackTitle?: string;
+  artist?: string;
+  model?: string;
+  signal?: AbortSignal;
+  onProgress?: (info: {
+    stage: string;
+    model?: string;
+    elapsedSec?: number;
+    uniqueLines?: number;
+    totalLines?: number;
+    chars?: number;
+  }) => void;
+}): Promise<BatchAnnotationResponse> {
+  const { signal, onProgress, ...body } = params;
+  const res = await fetch('/api/annotate/batch-stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error(`Batch stream failed (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult: BatchAnnotationResponse | null = null;
+  let streamError: string | null = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const blocks = buffer.split('\n\n');
+    buffer = blocks.pop() ?? '';
+
+    for (const block of blocks) {
+      const trimmed = block.trim();
+      if (!trimmed || trimmed.startsWith(':')) continue; // Ignore keepalive comments
+
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of trimmed.split('\n')) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+
+      const rawData = dataLines.join('\n');
+      if (!rawData) continue;
+      const parsed = JSON.parse(rawData);
+
+      if (eventName === 'progress') {
+        onProgress?.(parsed);
+      } else if (eventName === 'complete') {
+        finalResult = parsed as BatchAnnotationResponse;
+      } else if (eventName === 'error') {
+        streamError = parsed.error || 'Gemini annotation failed.';
+      }
+    }
+  }
+
+  if (streamError) {
+    throw new Error(streamError);
+  }
+  if (!finalResult) {
+    throw new Error('Annotation stream ended before receiving results.');
+  }
+  return finalResult;
+}
+
 export async function annotateSingleLiveLine(params: {
   line: string;
   previousLines: string[];
   targetLanguage: string;
+  model?: string;
 }): Promise<SingleLineAnnotationResponse> {
   const res = await fetch('/api/annotate/line', {
     method: 'POST',

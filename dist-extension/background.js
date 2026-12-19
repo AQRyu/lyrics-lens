@@ -1,5 +1,5 @@
-import { r as fetchLrclibInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-B5_Pvc8t.js";
-import { t as getExtensionApiKey } from "./chunks/storage-DQnFOyoL.js";
+import { r as fetchLrclibInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-mqfnw9I3.js";
+import { t as getExtensionApiKey } from "./chunks/storage-B6Fc4R-V.js";
 // extension/background.ts
 var OFFSCREEN_DOCUMENT_PATH = "offscreen.html";
 var activeLiveTabId = null;
@@ -78,15 +78,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 				if (typeof targetTab === "number") chrome.tabs.sendMessage(targetTab, message).catch(() => {});
 				return { ok: true };
 			}
-			case "LYRICLENS_LOOKUP_LRC": return {
-				ok: true,
-				...await fetchLrclibInExtension({
-					trackName: message.trackName,
-					artistName: message.artistName,
-					duration: message.duration,
-					query: message.query
-				})
-			};
+			case "LYRICLENS_LOOKUP_LRC": {
+				const apiKey = await getExtensionApiKey();
+				return {
+					ok: true,
+					...await fetchLrclibInExtension({
+						trackName: message.trackName,
+						artistName: message.artistName,
+						duration: message.duration,
+						query: message.query,
+						rawTitle: message.rawTitle,
+						apiKey: apiKey || void 0
+					})
+				};
+			}
 			case "LYRICLENS_ANNOTATE_BATCH": {
 				const apiKey = await getExtensionApiKey();
 				if (!apiKey) throw new Error("Add your Gemini API key in the LyricLens extension popup.");

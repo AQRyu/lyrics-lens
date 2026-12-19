@@ -17,6 +17,7 @@ export interface AnnotatedLine {
 export interface BatchAnnotationResponse {
   detectedLanguage: string;
   pronunciationSystem: string;
+  usedModel?: string;
   lines: Array<{
     startTimeMs: number;
     original: string;
@@ -30,6 +31,7 @@ export interface SingleLineAnnotationResponse {
   pronunciationSystem: string;
   pronunciation: string;
   translation: string;
+  usedModel?: string;
 }
 
 export interface AnnotatedTrack {
@@ -41,6 +43,7 @@ export interface AnnotatedTrack {
   detectedLanguage: string;
   pronunciationSystem: string;
   targetLanguage: string;
+  usedModel?: string;
   lines: AnnotatedLine[];
   cachedAt: number;
 }
@@ -61,6 +64,7 @@ export interface OverlayPreferences {
   showPronunciation: boolean;
   showTranslation: boolean;
   targetLanguage: string;
+  modelPreference?: string;
   offsetMs: number;
   collapsed: boolean;
   position: {
@@ -117,6 +121,7 @@ export const DEFAULT_OVERLAY_PREFS: OverlayPreferences = {
   showPronunciation: true,
   showTranslation: true,
   targetLanguage: 'English',
+  modelPreference: 'auto',
   offsetMs: 0,
   collapsed: false,
   position: { x: 24, y: 24 },

@@ -3,6 +3,7 @@ import {
   buildCacheKey,
   cleanVideoTitle,
   parseLrc,
+  parsePlainLyricsToTimedLines,
 } from '../src/shared/lrcParser.ts';
 import {
   DEFAULT_OVERLAY_PREFS,
@@ -144,18 +145,24 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
         artistName,
         duration: videoDuration,
         query: parsedTitle.query,
+        rawTitle,
       });
 
-      if (!lrcRes?.ok || !lrcRes.match?.syncedLyrics) {
+      if (!lrcRes?.ok || (!lrcRes.match?.syncedLyrics && !lrcRes.match?.plainLyrics)) {
         isLoading = false;
         errorMsg =
-          'No synced .lrc found on LRCLIB for this video. Open the LyricLens popup to start Live Tab Audio listening.';
+          'No lyrics found on LRCLIB for this video. Open the LyricLens popup to start Live Tab Audio listening.';
         renderOverlay();
         return;
       }
 
-      currentRawLrc = lrcRes.match.syncedLyrics as string;
-      const parsedLines = parseLrc(currentRawLrc);
+      currentRawLrc = (lrcRes.match.syncedLyrics || lrcRes.match.plainLyrics) as string;
+      const parsedLines = lrcRes.match.syncedLyrics
+        ? parseLrc(lrcRes.match.syncedLyrics as string)
+        : parsePlainLyricsToTimedLines(
+            lrcRes.match.plainLyrics as string,
+            lrcRes.match.duration || videoDuration || 180
+          );
       loadingLabel = `Annotating ${parsedLines.length} lines with gemini-4-hydrogen...`;
       renderOverlay();
 

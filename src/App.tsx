@@ -4,6 +4,7 @@ import {
   type AnnotatedLine,
   type AnnotatedTrack,
   type LiveSessionState,
+  type LrcLine,
   type LrclibTrack,
   type OverlayPreferences,
   type PipelineMode,
@@ -11,8 +12,18 @@ import {
 } from './shared/types.ts';
 import { SAMPLE_TRACKS } from './shared/sampleTracks.ts';
 import { synthesizeSampleTrackWavUrl } from './shared/audioSynth.ts';
-import { buildCacheKey, cleanVideoTitle, parseLrc } from './shared/lrcParser.ts';
-import { annotateLyricsBatch, lookupLrclibTrack } from './services/apiClient.ts';
+import {
+  buildCacheKey,
+  cleanVideoTitle,
+  parseLrc,
+  parsePlainLyricsToTimedLines,
+} from './shared/lrcParser.ts';
+import { buildInstantPronunciationMap } from './shared/localPronunciation.ts';
+import {
+  annotateLyricsBatchStream,
+  fetchYouTubeOembed,
+  lookupLrclibTrack,
+} from './services/apiClient.ts';
 import {
   clearAllCachedTracks,
   deleteCachedTrack,
@@ -23,19 +34,26 @@ import {
   saveOverlayPreferences,
 } from './services/cacheStore.ts';
 import { LiveAudioBridge, type LiveAudioInputSource } from './services/liveAudioBridge.ts';
-import { MediaStage } from './components/MediaStage.tsx';
+import { MediaStage, type ActiveYouTubeVideo } from './components/MediaStage.tsx';
+import type { YouTubePlayerHandle } from './components/YouTubeEmbedPlayer.tsx';
 import { StudioInspector } from './components/StudioInspector.tsx';
 import { TranscriptCacheView } from './components/TranscriptCacheView.tsx';
 import { ExtensionGuideView } from './components/ExtensionGuideView.tsx';
 
 type ActiveTab = 'studio' | 'transcript' | 'extension';
 
+const INITIAL_TEST_YOUTUBE_URL =
+  'https://www.youtube.com/watch?v=0LlyohVmXMA&list=RD0LlyohVmXMA&start_radio=1';
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
   const [mode, setMode] = useState<PipelineMode>('lrc');
 
   // Media playback state
-  const [activeSample, setActiveSample] = useState<SampleTrack | null>(SAMPLE_TRACKS[0]);
+  const [activeSample, setActiveSample] = useState<SampleTrack | null>(null);
+  const [activeYouTube, setActiveYouTube] = useState<ActiveYouTubeVideo | null>(null);
+  const [youtubeUrlInput, setYoutubeUrlInput] = useState(INITIAL_TEST_YOUTUBE_URL);
+  const [isLoadingYouTube, setIsLoadingYouTube] = useState(false);
   const [uploadedMedia, setUploadedMedia] = useState<{
     url: string;
     name: string;
@@ -44,7 +62,7 @@ export default function App() {
   const [sampleAudioUrl, setSampleAudioUrl] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
-  const [durationMs, setDurationMs] = useState(SAMPLE_TRACKS[0].durationSec * 1000);
+  const [durationMs, setDurationMs] = useState(172000);
   const [isMuted, setIsMuted] = useState(false);
 
   // Overlay preferences & visibility
@@ -52,16 +70,16 @@ export default function App() {
   const [overlayVisible, setOverlayVisible] = useState(true);
 
   // Mode A: Synced LRC & Batch Annotation
-  const [titleInput, setTitleInput] = useState(SAMPLE_TRACKS[0].youtubeStyleTitle);
-  const [artistInput, setArtistInput] = useState(SAMPLE_TRACKS[0].artist);
+  const [titleInput, setTitleInput] = useState('');
+  const [artistInput, setArtistInput] = useState('');
   const [isSearchingLrc, setIsSearchingLrc] = useState(false);
   const [isAnnotating, setIsAnnotating] = useState(false);
   const [loadingLabel, setLoadingLabel] = useState<string>('');
   const [lrcResults, setLrcResults] = useState<LrclibTrack[]>([]);
   const [activeTrack, setActiveTrack] = useState<AnnotatedTrack | null>(null);
   const [wasFromCache, setWasFromCache] = useState(false);
-  const [currentRawLrc, setCurrentRawLrc] = useState<string>(SAMPLE_TRACKS[0].lrcText);
-  const [currentVideoId, setCurrentVideoId] = useState<string>(SAMPLE_TRACKS[0].id);
+  const [currentParsedLines, setCurrentParsedLines] = useState<LrcLine[]>([]);
+  const [currentVideoId, setCurrentVideoId] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [cachedTracks, setCachedTracks] = useState<AnnotatedTrack[]>(() => listCachedTracks());
 
@@ -86,21 +104,25 @@ export default function App() {
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const ytPlayerRef = useRef<YouTubePlayerHandle | null>(null);
   const liveBridgeRef = useRef<LiveAudioBridge | null>(null);
+  const annotationAbortRef = useRef<AbortController | null>(null);
+  const annotationSeqRef = useRef(0);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
   const getActiveMediaElement = useCallback((): HTMLMediaElement | null => {
+    if (activeYouTube) return null;
     return uploadedMedia?.isVideo ? videoRef.current : audioRef.current;
-  }, [uploadedMedia]);
+  }, [activeYouTube, uploadedMedia]);
 
   // Synthesize playable studio WAV backing track whenever activeSample changes
   useEffect(() => {
-    if (!activeSample || uploadedMedia) {
+    if (!activeSample || uploadedMedia || activeYouTube) {
       setSampleAudioUrl(null);
       return;
     }
@@ -110,11 +132,11 @@ export default function App() {
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [activeSample, uploadedMedia]);
+  }, [activeSample, uploadedMedia, activeYouTube]);
 
-  // High-frequency requestAnimationFrame clock for buttery-smooth karaoke line sync while playing
+  // High-frequency requestAnimationFrame clock for buttery-smooth karaoke line sync while playing local/sample audio
   useEffect(() => {
-    if (!isPlaying) return;
+    if (!isPlaying || activeYouTube) return;
     let rafId = 0;
     const tick = () => {
       const el = getActiveMediaElement();
@@ -125,7 +147,7 @@ export default function App() {
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, getActiveMediaElement]);
+  }, [isPlaying, activeYouTube, getActiveMediaElement]);
 
   // Initialize LiveAudioBridge once
   useEffect(() => {
@@ -171,22 +193,30 @@ export default function App() {
     };
   }, []);
 
-  // Run batch annotation on parsed LRC (with localStorage caching)
+  // Run batch annotation on parsed LrcLine[] via SSE stream (immediate raw lyrics + localStorage caching + AbortController)
   const runBatchAnnotation = useCallback(
     async (params: {
       videoId: string;
       title: string;
       artist: string;
-      lrcText: string;
+      lines: LrcLine[];
       targetLanguage: string;
+      model?: string;
       forceRefresh?: boolean;
     }) => {
-      const parsed = parseLrc(params.lrcText);
-      if (parsed.length === 0) {
-        setErrorMessage('No valid [mm:ss.xx] timestamped lines found in this LRC.');
+      if (params.lines.length === 0) {
+        setErrorMessage('No lyric lines found to annotate.');
         return;
       }
 
+      // Abort any superseded annotation stream
+      annotationAbortRef.current?.abort();
+      const controller = new AbortController();
+      annotationAbortRef.current = controller;
+      const mySeq = ++annotationSeqRef.current;
+      const requestedModel = params.model || prefs.modelPreference || 'auto';
+
+      setCurrentParsedLines(params.lines);
       setErrorMessage(null);
 
       if (!params.forceRefresh) {
@@ -194,23 +224,61 @@ export default function App() {
         if (cached) {
           setActiveTrack(cached);
           setWasFromCache(true);
+          setIsAnnotating(false);
+          setLoadingLabel('');
           return;
         }
       }
 
+      // Immediately show raw timestamped lyrics + instant local tone-marked Pinyin for Chinese tracks
+      const uniqueCount = new Set(params.lines.map((l) => l.original.trim()).filter(Boolean)).size;
+      const instantPron = buildInstantPronunciationMap(params.lines);
+      setActiveTrack({
+        cacheKey: buildCacheKey(params.videoId, params.targetLanguage),
+        videoId: params.videoId,
+        title: params.title,
+        artist: params.artist,
+        source: 'lrc',
+        detectedLanguage: instantPron.detectedLanguage,
+        pronunciationSystem: instantPron.pronunciationSystem,
+        targetLanguage: params.targetLanguage,
+        cachedAt: Date.now(),
+        lines: params.lines.map((line, idx) => ({
+          id: `${params.videoId}-raw-${idx}`,
+          startTimeMs: line.startTimeMs,
+          original: line.original,
+          pronunciation: instantPron.byIndex[idx] ?? '',
+          translation: '',
+          isFinal: true,
+        })),
+      });
+
       setIsAnnotating(true);
       setWasFromCache(false);
       setLoadingLabel(
-        `Annotating ${parsed.length} lines into ${params.targetLanguage} with gemini-4-hydrogen...`
+        `Translating ${uniqueCount} unique lines into ${params.targetLanguage}...`
       );
 
       try {
-        const response = await annotateLyricsBatch({
-          lines: parsed,
+        const response = await annotateLyricsBatchStream({
+          lines: params.lines,
           targetLanguage: params.targetLanguage,
           trackTitle: params.title,
           artist: params.artist,
+          model: requestedModel,
+          signal: controller.signal,
+          onProgress: (info) => {
+            if (mySeq !== annotationSeqRef.current) return;
+            const secLabel = typeof info.elapsedSec === 'number' && info.elapsedSec > 0 ? ` (${info.elapsedSec}s)` : '';
+            const modelTag = info.model || 'Gemini';
+            const verb = info.stage === 'failover' ? 'Failing over to' : 'Translating with';
+            setLoadingLabel(
+              `${verb} ${modelTag} (${info.uniqueLines ?? uniqueCount} unique lines → ${params.targetLanguage})${secLabel}...`
+            );
+          },
         });
+
+        if (mySeq !== annotationSeqRef.current) return;
 
         const annotatedTrack: AnnotatedTrack = {
           cacheKey: buildCacheKey(params.videoId, params.targetLanguage),
@@ -218,15 +286,16 @@ export default function App() {
           title: params.title,
           artist: params.artist,
           source: 'lrc',
-          detectedLanguage: response.detectedLanguage,
-          pronunciationSystem: response.pronunciationSystem,
+          detectedLanguage: response.detectedLanguage || instantPron.detectedLanguage,
+          pronunciationSystem: response.pronunciationSystem || instantPron.pronunciationSystem,
           targetLanguage: params.targetLanguage,
+          usedModel: response.usedModel,
           cachedAt: Date.now(),
           lines: response.lines.map((line, index) => ({
             id: `${params.videoId}-${index}-${line.startTimeMs}`,
             startTimeMs: line.startTimeMs,
             original: line.original,
-            pronunciation: line.pronunciation,
+            pronunciation: line.pronunciation?.trim() || instantPron.byIndex[index] || '',
             translation: line.translation,
             isFinal: true,
           })),
@@ -236,51 +305,166 @@ export default function App() {
         setActiveTrack(annotatedTrack);
         setCachedTracks(listCachedTracks());
       } catch (err) {
+        if (controller.signal.aborted || mySeq !== annotationSeqRef.current) {
+          return;
+        }
         const message =
           err instanceof Error ? err.message : 'Batch annotation failed. Check your Gemini secret.';
         setErrorMessage(message);
-        // Still display raw un-annotated timestamped lines so playback sync remains usable
-        setActiveTrack({
-          cacheKey: buildCacheKey(params.videoId, params.targetLanguage),
-          videoId: params.videoId,
-          title: params.title,
-          artist: params.artist,
-          source: 'lrc',
-          detectedLanguage: 'Pending annotation',
-          pronunciationSystem: 'Unavailable',
-          targetLanguage: params.targetLanguage,
-          cachedAt: Date.now(),
-          lines: parsed.map((line, idx) => ({
-            id: `${params.videoId}-raw-${idx}`,
-            startTimeMs: line.startTimeMs,
-            original: line.original,
-            pronunciation: '',
-            translation: '',
-            isFinal: true,
-          })),
-        });
       } finally {
-        setIsAnnotating(false);
+        if (mySeq === annotationSeqRef.current) {
+          setIsAnnotating(false);
+          setLoadingLabel('');
+        }
+      }
+    },
+    [prefs.modelPreference]
+  );
+
+  // Helper to process a matched LRCLIB record (synced LRC or plain lyrics fallback)
+  const applyLrclibMatch = useCallback(
+    async (
+      track: LrclibTrack,
+      cacheVideoId: string,
+      targetLanguage: string,
+      resolvedNote?: string
+    ) => {
+      if (track.syncedLyrics) {
+        const parsed = parseLrc(track.syncedLyrics);
+        await runBatchAnnotation({
+          videoId: cacheVideoId,
+          title: track.trackName,
+          artist: track.artistName,
+          lines: parsed,
+          targetLanguage,
+        });
+        if (resolvedNote) notify(resolvedNote);
+        return;
+      }
+
+      if (track.plainLyrics) {
+        const estDurationSec = track.duration || Math.round(durationMs / 1000) || 180;
+        const timed = parsePlainLyricsToTimedLines(track.plainLyrics, estDurationSec);
+        if (track.duration) setDurationMs(track.duration * 1000);
+        await runBatchAnnotation({
+          videoId: cacheVideoId,
+          title: track.trackName,
+          artist: track.artistName,
+          lines: timed,
+          targetLanguage,
+        });
+        notify(
+          resolvedNote
+            ? `${resolvedNote} · Using estimated line timing (LRCLIB has plain lyrics only)`
+            : 'Loaded plain lyrics from LRCLIB with estimated pacing — use -0.5s / +0.5s or click lines to sync'
+        );
+        return;
+      }
+
+      setErrorMessage('This LRCLIB entry has no lyrics text. Try another result or Live Audio.');
+    },
+    [durationMs, notify, runBatchAnnotation]
+  );
+
+  const handleLoadYouTubeUrl = useCallback(
+    async (urlStr: string, overrideLang?: string) => {
+      const targetLang = overrideLang || prefs.targetLanguage;
+      setIsLoadingYouTube(true);
+      setIsSearchingLrc(true);
+      setErrorMessage(null);
+      setLrcResults([]);
+      setMode('lrc');
+      setOverlayVisible(true);
+
+      const el = getActiveMediaElement();
+      if (el) el.pause();
+      if (uploadedMedia) {
+        URL.revokeObjectURL(uploadedMedia.url);
+        setUploadedMedia(null);
+      }
+
+      try {
+        const meta = await fetchYouTubeOembed(urlStr);
+        setActiveSample(null);
+        setActiveYouTube({
+          videoId: meta.videoId,
+          url: meta.canonicalUrl,
+          title: meta.title,
+          authorName: meta.authorName,
+        });
+        setIsPlaying(false);
+        setCurrentTimeMs(0);
+        setTitleInput(meta.title);
+        setArtistInput('');
+        setCurrentVideoId(`yt:${meta.videoId}`);
+
+        // Check local cache for this YouTube video first
+        const cached = getCachedTrack(`yt:${meta.videoId}`, targetLang);
+        if (cached) {
+          setActiveTrack(cached);
+          setWasFromCache(true);
+          setCurrentParsedLines(
+            cached.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
+          );
+          notify(`Loaded cached lyrics for "${cached.title}"`);
+          return;
+        }
+
+        setLoadingLabel(`Resolving song title & fetching lyrics for YouTube video...`);
+        const cleaned = cleanVideoTitle(meta.title);
+        const { match, candidates, resolvedMeta } = await lookupLrclibTrack({
+          trackName: cleaned.title || meta.title,
+          artistName: cleaned.artist || undefined,
+          query: cleaned.query,
+          rawTitle: meta.title,
+          videoId: meta.videoId,
+        });
+
+        setLrcResults(candidates);
+
+        if (match) {
+          if (resolvedMeta) {
+            setTitleInput(resolvedMeta.originalTitle);
+            setArtistInput(resolvedMeta.originalArtist);
+          }
+          await applyLrclibMatch(
+            match,
+            `yt:${meta.videoId}`,
+            targetLang,
+            resolvedMeta
+              ? `Resolved to "${resolvedMeta.originalTitle}" by ${resolvedMeta.originalArtist}`
+              : undefined
+          );
+        } else {
+          setActiveTrack(null);
+          setErrorMessage(
+            'Could not find lyrics on LRCLIB for this video. Edit the title manually, paste .lrc lines, or switch to Live Audio.'
+          );
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to load YouTube video.');
+      } finally {
+        setIsLoadingYouTube(false);
+        setIsSearchingLrc(false);
         setLoadingLabel('');
       }
     },
-    []
+    [
+      prefs.targetLanguage,
+      getActiveMediaElement,
+      uploadedMedia,
+      notify,
+      applyLrclibMatch,
+    ]
   );
 
-  // Auto-load & annotate the initial Mandarin sample track on mount
+  // Auto-load the user's requested YouTube test video on initial mount
   const initialBootRef = useRef(false);
   useEffect(() => {
     if (initialBootRef.current) return;
     initialBootRef.current = true;
-    const first = SAMPLE_TRACKS[0];
-    void runBatchAnnotation({
-      videoId: first.id,
-      title: first.title,
-      artist: first.artist,
-      lrcText: first.lrcText,
-      targetLanguage: prefs.targetLanguage,
-    });
-  }, [prefs.targetLanguage, runBatchAnnotation]);
+    void handleLoadYouTubeUrl(INITIAL_TEST_YOUTUBE_URL);
+  }, [handleLoadYouTubeUrl]);
 
   const handleUpdatePrefs = useCallback((partial: Partial<OverlayPreferences>) => {
     setPrefs((prev) => {
@@ -298,12 +482,12 @@ export default function App() {
     (nextLang: string) => {
       handleUpdatePrefs({ targetLanguage: nextLang });
       liveBridgeRef.current?.setTargetLanguage(nextLang);
-      if (mode === 'lrc' && currentRawLrc) {
+      if (mode === 'lrc' && currentParsedLines.length > 0) {
         void runBatchAnnotation({
           videoId: currentVideoId,
           title: activeTrack?.title || activeSample?.title || titleInput,
           artist: activeTrack?.artist || activeSample?.artist || artistInput,
-          lrcText: currentRawLrc,
+          lines: currentParsedLines,
           targetLanguage: nextLang,
         });
       }
@@ -311,7 +495,7 @@ export default function App() {
     [
       handleUpdatePrefs,
       mode,
-      currentRawLrc,
+      currentParsedLines,
       currentVideoId,
       activeTrack,
       activeSample,
@@ -321,15 +505,45 @@ export default function App() {
     ]
   );
 
+  const handleModelPreferenceChange = useCallback(
+    (nextModel: string) => {
+      handleUpdatePrefs({ modelPreference: nextModel });
+      liveBridgeRef.current?.setModelPreference(nextModel);
+      if (mode === 'lrc' && currentParsedLines.length > 0) {
+        void runBatchAnnotation({
+          videoId: currentVideoId,
+          title: activeTrack?.title || activeSample?.title || titleInput,
+          artist: activeTrack?.artist || activeSample?.artist || artistInput,
+          lines: currentParsedLines,
+          targetLanguage: prefs.targetLanguage,
+          model: nextModel,
+          forceRefresh: true,
+        });
+      }
+    },
+    [
+      handleUpdatePrefs,
+      mode,
+      currentParsedLines,
+      currentVideoId,
+      activeTrack,
+      activeSample,
+      titleInput,
+      artistInput,
+      prefs.targetLanguage,
+      runBatchAnnotation,
+    ]
+  );
+
   const handleSelectSample = useCallback(
     (sample: SampleTrack) => {
-      // Stop playback & clear uploaded media
       const el = getActiveMediaElement();
       if (el) el.pause();
       if (uploadedMedia) {
         URL.revokeObjectURL(uploadedMedia.url);
         setUploadedMedia(null);
       }
+      setActiveYouTube(null);
 
       setMode('lrc');
       setActiveSample(sample);
@@ -338,7 +552,6 @@ export default function App() {
       setDurationMs(sample.durationSec * 1000);
       setTitleInput(sample.youtubeStyleTitle);
       setArtistInput(sample.artist);
-      setCurrentRawLrc(sample.lrcText);
       setCurrentVideoId(sample.id);
       setLrcResults([]);
       handleUpdatePrefs({ offsetMs: 0 });
@@ -347,7 +560,7 @@ export default function App() {
         videoId: sample.id,
         title: sample.title,
         artist: sample.artist,
-        lrcText: sample.lrcText,
+        lines: parseLrc(sample.lrcText),
         targetLanguage: prefs.targetLanguage,
       });
     },
@@ -361,6 +574,7 @@ export default function App() {
       if (uploadedMedia) {
         URL.revokeObjectURL(uploadedMedia.url);
       }
+      setActiveYouTube(null);
 
       const url = URL.createObjectURL(file);
       const isVideo = file.type.startsWith('video/');
@@ -391,32 +605,31 @@ export default function App() {
       const trackName = cleaned.title || titleInput.trim();
       const artistName = artistInput.trim() || cleaned.artist;
 
-      const { match, candidates } = await lookupLrclibTrack({
+      const { match, candidates, resolvedMeta } = await lookupLrclibTrack({
         trackName,
         artistName: artistName || undefined,
         duration: durationMs > 0 ? Math.round(durationMs / 1000) : undefined,
         query: cleaned.query,
+        rawTitle: titleInput,
+        videoId: activeYouTube?.videoId,
       });
 
       setLrcResults(candidates);
 
-      if (match?.syncedLyrics) {
-        setCurrentRawLrc(match.syncedLyrics);
-        setCurrentVideoId(`lrclib:${match.id}`);
-        await runBatchAnnotation({
-          videoId: `lrclib:${match.id}`,
-          title: match.trackName,
-          artist: match.artistName,
-          lrcText: match.syncedLyrics,
-          targetLanguage: prefs.targetLanguage,
-        });
-      } else if (candidates.length === 0) {
-        setErrorMessage(
-          'No synced lyrics found on LRCLIB for this query. Try simplifying the title or switch to Live Audio listening.'
+      if (match) {
+        const cacheId = activeYouTube ? `yt:${activeYouTube.videoId}` : `lrclib:${match.id}`;
+        setCurrentVideoId(cacheId);
+        await applyLrclibMatch(
+          match,
+          cacheId,
+          prefs.targetLanguage,
+          resolvedMeta
+            ? `Resolved to "${resolvedMeta.originalTitle}" by ${resolvedMeta.originalArtist}`
+            : undefined
         );
       } else {
         setErrorMessage(
-          'Found matching tracks on LRCLIB, but the top result has no synced timestamps. Pick a synced result or switch to Live Audio.'
+          'No lyrics found on LRCLIB for this query. Try simplifying the title or switch to Live Audio listening.'
         );
       }
     } catch (err) {
@@ -424,45 +637,48 @@ export default function App() {
     } finally {
       setIsSearchingLrc(false);
     }
-  }, [titleInput, artistInput, durationMs, runBatchAnnotation, prefs.targetLanguage]);
+  }, [titleInput, artistInput, durationMs, activeYouTube, applyLrclibMatch, prefs.targetLanguage]);
 
   const handleSelectLrclibTrack = useCallback(
     (track: LrclibTrack) => {
-      const lrc = track.syncedLyrics;
-      if (!lrc) {
-        setErrorMessage('This LRCLIB entry has plain text only. Pick a Synced LRC entry or use Live Audio.');
-        return;
-      }
-      setCurrentRawLrc(lrc);
-      setCurrentVideoId(`lrclib:${track.id}`);
-      void runBatchAnnotation({
-        videoId: `lrclib:${track.id}`,
-        title: track.trackName,
-        artist: track.artistName,
-        lrcText: lrc,
-        targetLanguage: prefs.targetLanguage,
-      });
+      const cacheId = activeYouTube ? `yt:${activeYouTube.videoId}` : `lrclib:${track.id}`;
+      setCurrentVideoId(cacheId);
+      void applyLrclibMatch(track, cacheId, prefs.targetLanguage);
     },
-    [runBatchAnnotation, prefs.targetLanguage]
+    [activeYouTube, applyLrclibMatch, prefs.targetLanguage]
   );
 
   const handleApplyCustomLrc = useCallback(
     (lrcText: string) => {
-      const id = `custom:${Date.now()}`;
-      setCurrentRawLrc(lrcText);
+      const id = activeYouTube ? `yt:${activeYouTube.videoId}` : `custom:${Date.now()}`;
       setCurrentVideoId(id);
+      const parsed = parseLrc(lrcText);
+      const lines =
+        parsed.length > 0
+          ? parsed
+          : parsePlainLyricsToTimedLines(lrcText, Math.round(durationMs / 1000) || 180);
       void runBatchAnnotation({
         videoId: id,
         title: titleInput.trim() || 'Custom LRC Track',
         artist: artistInput.trim(),
-        lrcText,
+        lines,
         targetLanguage: prefs.targetLanguage,
+        forceRefresh: true,
       });
     },
-    [titleInput, artistInput, runBatchAnnotation, prefs.targetLanguage]
+    [activeYouTube, durationMs, titleInput, artistInput, runBatchAnnotation, prefs.targetLanguage]
   );
 
   const handleTogglePlay = useCallback(async () => {
+    if (activeYouTube) {
+      if (isPlaying) {
+        ytPlayerRef.current?.pause();
+      } else {
+        ytPlayerRef.current?.play();
+      }
+      return;
+    }
+
     const el = getActiveMediaElement();
     if (!el) return;
     if (el.paused) {
@@ -476,19 +692,34 @@ export default function App() {
       el.pause();
       setIsPlaying(false);
     }
-  }, [getActiveMediaElement]);
+  }, [activeYouTube, isPlaying, getActiveMediaElement]);
 
   const handleSeekToMs = useCallback(
     (ms: number) => {
-      const el = getActiveMediaElement();
       const clampedMs = Math.max(0, Math.min(durationMs || ms, ms));
+      if (activeYouTube) {
+        ytPlayerRef.current?.seekToMs(clampedMs);
+        setCurrentTimeMs(clampedMs);
+        return;
+      }
+      const el = getActiveMediaElement();
       if (el) {
         el.currentTime = clampedMs / 1000;
       }
       setCurrentTimeMs(clampedMs);
     },
-    [getActiveMediaElement, durationMs]
+    [activeYouTube, getActiveMediaElement, durationMs]
   );
+
+  const handleToggleMute = useCallback(() => {
+    setIsMuted((prev) => {
+      const next = !prev;
+      if (activeYouTube) {
+        ytPlayerRef.current?.setMuted(next);
+      }
+      return next;
+    });
+  }, [activeYouTube]);
 
   const handleStartLive = useCallback(async () => {
     setErrorMessage(null);
@@ -535,9 +766,9 @@ export default function App() {
       currentTimeMs,
       interimText: mode === 'live' ? liveState.interimText : '',
       liveStatus: liveState.status,
-      isLoading: mode === 'lrc' && (isAnnotating || isSearchingLrc),
+      isLoading: mode === 'lrc' && (isAnnotating || isSearchingLrc || isLoadingYouTube),
       loadingLabel: loadingLabel || (isSearchingLrc ? 'Searching LRCLIB...' : undefined),
-      error: mode === 'live' ? liveState.error : null,
+      error: mode === 'live' ? liveState.error : errorMessage,
       prefs,
     }),
     [
@@ -548,8 +779,10 @@ export default function App() {
       liveState.interimText,
       liveState.status,
       liveState.error,
+      errorMessage,
       isAnnotating,
       isSearchingLrc,
+      isLoadingYouTube,
       loadingLabel,
       prefs,
     ]
@@ -638,10 +871,16 @@ export default function App() {
             <div className="lg:col-span-8">
               <MediaStage
                 activeSample={activeSample}
+                activeYouTube={activeYouTube}
+                youtubeUrlInput={youtubeUrlInput}
+                onYoutubeUrlInputChange={setYoutubeUrlInput}
+                onLoadYouTubeUrl={(url) => void handleLoadYouTubeUrl(url)}
+                isLoadingYouTube={isLoadingYouTube}
                 uploadedMedia={uploadedMedia}
                 audioUrl={sampleAudioUrl}
                 audioRef={audioRef}
                 videoRef={videoRef}
+                ytPlayerRef={ytPlayerRef}
                 isPlaying={isPlaying}
                 currentTimeMs={currentTimeMs}
                 durationMs={durationMs}
@@ -652,7 +891,7 @@ export default function App() {
                 samples={SAMPLE_TRACKS}
                 onTogglePlay={() => void handleTogglePlay()}
                 onSeekToMs={handleSeekToMs}
-                onToggleMute={() => setIsMuted((m) => !m)}
+                onToggleMute={handleToggleMute}
                 onToggleOverlayVisible={() => setOverlayVisible((v) => !v)}
                 onResetOverlayPos={() => handleUpdatePrefs({ position: { x: 24, y: 24 } })}
                 onSelectSample={handleSelectSample}
@@ -660,6 +899,7 @@ export default function App() {
                 onLoadedMetadata={(dur) => {
                   if (Number.isFinite(dur) && dur > 0) setDurationMs(dur);
                 }}
+                onPlayingChange={(playing) => setIsPlaying(playing)}
                 onEnded={() => setIsPlaying(false)}
               />
             </div>
@@ -680,6 +920,8 @@ export default function App() {
                 onArtistInputChange={setArtistInput}
                 targetLanguage={prefs.targetLanguage}
                 onTargetLanguageChange={handleTargetLanguageChange}
+                modelPreference={prefs.modelPreference || 'auto'}
+                onModelPreferenceChange={handleModelPreferenceChange}
                 isSearchingLrc={isSearchingLrc}
                 isAnnotating={isAnnotating}
                 lrcResults={lrcResults}
@@ -694,12 +936,12 @@ export default function App() {
                 onSelectLrclibTrack={handleSelectLrclibTrack}
                 onApplyCustomLrc={handleApplyCustomLrc}
                 onReannotateCurrent={() => {
-                  if (!currentRawLrc) return;
+                  if (currentParsedLines.length === 0) return;
                   void runBatchAnnotation({
                     videoId: currentVideoId,
                     title: activeTrack?.title || titleInput,
                     artist: activeTrack?.artist || artistInput,
-                    lrcText: currentRawLrc,
+                    lines: currentParsedLines,
                     targetLanguage: prefs.targetLanguage,
                     forceRefresh: true,
                   });
@@ -726,6 +968,9 @@ export default function App() {
               setActiveTrack(track);
               setWasFromCache(true);
               setCurrentVideoId(track.videoId);
+              setCurrentParsedLines(
+                track.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
+              );
               handleUpdatePrefs({ targetLanguage: track.targetLanguage });
               setActiveTab('studio');
               notify(`Loaded "${track.title}" from local cache`);

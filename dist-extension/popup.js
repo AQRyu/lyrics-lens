@@ -1,4 +1,4 @@
-import { a as TARGET_LANGUAGES, i as setExtensionApiKey, n as getExtensionOverlayPrefs, r as saveExtensionOverlayPrefs, t as getExtensionApiKey } from "./chunks/storage-DQnFOyoL.js";
+import { a as TARGET_LANGUAGES, i as setExtensionApiKey, n as getExtensionOverlayPrefs, r as saveExtensionOverlayPrefs, t as getExtensionApiKey } from "./chunks/storage-B6Fc4R-V.js";
 // extension/popup.ts
 var apiKeyInput = document.getElementById("apiKeyInput");
 var saveKeyBtn = document.getElementById("saveKeyBtn");

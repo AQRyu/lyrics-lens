@@ -16,6 +16,7 @@
     showPronunciation: true,
     showTranslation: true,
     targetLanguage: "English",
+    modelPreference: "auto",
     offsetMs: 0,
     collapsed: false,
     position: { x: 24, y: 24 }
@@ -90,6 +91,19 @@
       }
     }
     return { artist: "", title: cleaned || rawTitle.trim(), query: cleaned || rawTitle.trim() };
+  }
+  function parsePlainLyricsToTimedLines(plainLyrics, durationSec = 180) {
+    const rawLines = plainLyrics.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (rawLines.length === 0) return [];
+    const totalMs = Math.max(3e4, Math.round(durationSec * 1e3));
+    const introMs = Math.min(1e4, Math.round(totalMs * 0.06));
+    const outroMs = Math.min(1e4, Math.round(totalMs * 0.06));
+    const usableMs = Math.max(1e4, totalMs - introMs - outroMs);
+    const stepMs = usableMs / Math.max(1, rawLines.length);
+    return rawLines.map((original, idx) => ({
+      startTimeMs: Math.round(introMs + idx * stepMs),
+      original
+    }));
   }
   function buildCacheKey(videoId, targetLanguage) {
     const normalizedId = videoId.trim().toLowerCase();
@@ -902,8 +916,8 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       rightHint.style.fontVariantNumeric = "tabular-nums";
       rightHint.textContent = mode === "lrc" ? `${formatTimestamp(currentTimeMs)} \xB7 ${lines.length} lines` : `${lines.length} lines captured`;
       this.footerEl.append(leftHint, rightHint);
-      if (isLoading) {
-        this.lastLinesSignature = "loading";
+      if (isLoading && lines.length === 0) {
+        this.lastLinesSignature = `loading:${loadingLabel ?? ""}`;
         this.bodyEl.textContent = "";
         const skel = document.createElement("div");
         skel.className = "ll-skeleton";
@@ -921,7 +935,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         this.bodyEl.appendChild(skel);
         return;
       }
-      if (error) {
+      if (error && lines.length === 0) {
         this.lastLinesSignature = `error:${error}`;
         this.bodyEl.textContent = "";
         const errBox = document.createElement("div");
@@ -941,6 +955,8 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       }
       const signature = [
         mode,
+        isLoading ? `busy:${loadingLabel ?? ""}` : "idle",
+        error ? `err:${error}` : "ok",
         prefs.showOriginal,
         prefs.showPronunciation,
         prefs.showTranslation,
@@ -949,7 +965,13 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       ].join("::");
       if (signature !== this.lastLinesSignature) {
         this.lastLinesSignature = signature;
-        this.renderAllLines(lines, activeIndex, interimText);
+        this.renderAllLines(
+          lines,
+          activeIndex,
+          interimText,
+          isLoading ? loadingLabel : void 0,
+          !isLoading && error ? error : void 0
+        );
         this.lastActiveIndex = activeIndex;
         this.scrollToActiveLine(activeIndex, Boolean(interimText));
       } else if (activeIndex !== this.lastActiveIndex) {
@@ -999,9 +1021,33 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         this.collapsedEl.appendChild(trans);
       }
     }
-    renderAllLines(lines, activeIndex, interimText) {
+    renderAllLines(lines, activeIndex, interimText, busyLabel, errorBanner) {
       const { prefs, mode } = this.state;
       this.bodyEl.textContent = "";
+      if (busyLabel) {
+        const banner = document.createElement("div");
+        banner.style.fontSize = "12px";
+        banner.style.color = "#FBBF24";
+        banner.style.padding = "7px 10px";
+        banner.style.marginBottom = "10px";
+        banner.style.borderRadius = "8px";
+        banner.style.background = "rgba(245, 158, 11, 0.1)";
+        banner.style.border = "1px solid rgba(245, 158, 11, 0.25)";
+        banner.textContent = busyLabel;
+        this.bodyEl.appendChild(banner);
+      } else if (errorBanner) {
+        const banner = document.createElement("div");
+        banner.style.fontSize = "12px";
+        banner.style.color = "#FCA5A5";
+        banner.style.padding = "7px 10px";
+        banner.style.marginBottom = "10px";
+        banner.style.borderRadius = "8px";
+        banner.style.background = "rgba(239, 68, 68, 0.12)";
+        banner.style.border = "1px solid rgba(239, 68, 68, 0.3)";
+        banner.style.lineHeight = "1.45";
+        banner.textContent = errorBanner;
+        this.bodyEl.appendChild(banner);
+      }
       lines.forEach((line, idx) => {
         const row = document.createElement("div");
         row.className = "ll-line";
@@ -1020,9 +1066,13 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         }
         const head = document.createElement("div");
         head.className = "ll-line-head";
-        if (prefs.showOriginal) {
+        const hasVisibleAnnotated = prefs.showPronunciation && Boolean(line.pronunciation) || prefs.showTranslation && Boolean(line.translation);
+        if (prefs.showOriginal || !hasVisibleAnnotated) {
           const orig = document.createElement("div");
           orig.className = "ll-original";
+          if (!prefs.showOriginal && !hasVisibleAnnotated) {
+            orig.style.opacity = "0.65";
+          }
           orig.textContent = line.original;
           head.appendChild(orig);
         }
@@ -1231,16 +1281,20 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
           trackName,
           artistName,
           duration: videoDuration,
-          query: parsedTitle.query
+          query: parsedTitle.query,
+          rawTitle
         });
-        if (!lrcRes?.ok || !lrcRes.match?.syncedLyrics) {
+        if (!lrcRes?.ok || !lrcRes.match?.syncedLyrics && !lrcRes.match?.plainLyrics) {
           isLoading = false;
-          errorMsg = "No synced .lrc found on LRCLIB for this video. Open the LyricLens popup to start Live Tab Audio listening.";
+          errorMsg = "No lyrics found on LRCLIB for this video. Open the LyricLens popup to start Live Tab Audio listening.";
           renderOverlay();
           return;
         }
-        currentRawLrc = lrcRes.match.syncedLyrics;
-        const parsedLines = parseLrc(currentRawLrc);
+        currentRawLrc = lrcRes.match.syncedLyrics || lrcRes.match.plainLyrics;
+        const parsedLines = lrcRes.match.syncedLyrics ? parseLrc(lrcRes.match.syncedLyrics) : parsePlainLyricsToTimedLines(
+          lrcRes.match.plainLyrics,
+          lrcRes.match.duration || videoDuration || 180
+        );
         loadingLabel = `Annotating ${parsedLines.length} lines with gemini-4-hydrogen...`;
         renderOverlay();
         const batchRes = await chrome.runtime.sendMessage({

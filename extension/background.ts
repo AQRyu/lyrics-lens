@@ -108,11 +108,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
 
       case 'LYRICLENS_LOOKUP_LRC': {
+        const apiKey = await getExtensionApiKey();
         const result = await fetchLrclibInExtension({
           trackName: message.trackName,
           artistName: message.artistName,
           duration: message.duration,
           query: message.query,
+          rawTitle: message.rawTitle,
+          apiKey: apiKey || undefined,
         });
         return { ok: true, ...result };
       }

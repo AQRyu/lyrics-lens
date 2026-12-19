@@ -21964,8 +21964,42 @@ var GoogleGenAI = class {
 	}
 };
 // src/shared/geminiSchemas.ts
-var ANNOTATION_MODEL = "gemini-4-hydrogen";
+/**
+* Current Gemini text models available for lyrics annotation & translation,
+* ordered fastest-first for smart auto-failover across separate quota pools.
+*/
+var ANNOTATION_MODELS = [
+	{
+		id: "gemini-3.5-flash-lite",
+		label: "Gemini 3.5 Flash Lite",
+		badge: "Fastest (~1–2s)",
+		thinkingLevel: "minimal"
+	},
+	{
+		id: "gemini-helium",
+		label: "Gemini 4 Flash (Helium)",
+		badge: "Balanced Flash",
+		thinkingLevel: "minimal"
+	},
+	{
+		id: "gemini-4-hydrogen",
+		label: "Gemini 4 Hydrogen",
+		badge: "High-precision",
+		thinkingLevel: "low"
+	}
+];
 var LIVE_TRANSCRIPTION_MODEL = "gemini-3.5-transcribe-live";
+/**
+* Returns the ordered failover chain of models to try.
+* - 'auto': tries all models fastest-first (gemini-3.5-flash-lite -> gemini-helium -> gemini-4-hydrogen)
+* - explicit model id: tries the chosen model first, then fails over to the remaining models on 429/5xx
+*/
+function getModelChain(preferred) {
+	if (!preferred || preferred === "auto") return [...ANNOTATION_MODELS];
+	const chosen = ANNOTATION_MODELS.find((m) => m.id === preferred);
+	if (!chosen) return [...ANNOTATION_MODELS];
+	return [chosen, ...ANNOTATION_MODELS.filter((m) => m.id !== chosen.id)];
+}
 /** Reconnect slightly before Gemini Live's 10-minute WebSocket session ceiling (9m 15s) */
 var LIVE_SESSION_ROLLOVER_MS = 555e3;
 var BATCH_ANNOTATION_SCHEMA = {
@@ -21995,7 +22029,7 @@ var BATCH_ANNOTATION_SCHEMA = {
 					},
 					pronunciation: {
 						type: "string",
-						description: "Accurate pronunciation guide (tone-marked Pinyin for Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean, or phonetic guide). Empty string if already in Latin script matching target language."
+						description: "Accurate pronunciation guide (tone-marked Pinyin for Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean, or phonetic guide). Always populate for non-Latin scripts even when targetLanguage is the same language."
 					},
 					translation: {
 						type: "string",
@@ -22049,10 +22083,10 @@ function buildBatchSystemInstruction(targetLanguage) {
 		"You are LyricLens, an expert multilingual lyricist and phonetics annotator.",
 		`Annotate every provided lyric line with accurate pronunciation and a natural, singable yet faithful translation into ${targetLanguage}.`,
 		"Pronunciation rules:",
-		"- Mandarin Chinese: Tone-marked Pinyin with proper spacing (e.g., \"Yuè guāng sǎ zài tái běi de jiē tóu\").",
+		"- Mandarin Chinese: ALWAYS provide tone-marked Pinyin with proper spacing (e.g., \"Yuè guāng sǎ zài tái běi de jiē tóu\"), even if the target translation language is also Chinese.",
 		"- Cantonese: Jyutping with tone numbers.",
-		"- Japanese: Hepburn Romaji with macrons where appropriate (e.g., \"Shūden no mado ni utsuru machi\").",
-		"- Korean: Revised Romanization of Korean with natural syllable hyphenation/spacing.",
+		"- Japanese: ALWAYS provide Hepburn Romaji with macrons where appropriate (e.g., \"Shūden no mado ni utsuru machi\"), even if target language is Japanese.",
+		"- Korean: ALWAYS provide Revised Romanization of Korean with natural syllable hyphenation/spacing.",
 		"- Other non-Latin scripts: Standard readable romanization.",
 		"- Latin-script songs: Provide concise phonetic pronunciation if different from target language, otherwise keep clean and readable.",
 		"CRITICAL: Return the EXACT same number of lines in the exact same order, preserving every startTimeMs integer verbatim."
@@ -22065,8 +22099,62 @@ function buildSingleLineSystemInstruction(targetLanguage) {
 		"Use tone-marked Pinyin for Mandarin Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean, or clear romanization for other non-Latin scripts."
 	].join("\n");
 }
+var TITLE_RESOLUTION_SCHEMA = {
+	type: "object",
+	properties: {
+		originalTitle: {
+			type: "string",
+			description: "The canonical song title in its original language/script (e.g., Simplified Chinese for Mandopop, Japanese kanji/kana for J-pop, Hangul for K-pop)."
+		},
+		originalArtist: {
+			type: "string",
+			description: "The primary artist name in their canonical script."
+		},
+		searchQueries: {
+			type: "array",
+			description: "2 to 4 concise LRCLIB search strings ordered from most likely to match (e.g., exact Simplified Chinese title alone, then title + artist).",
+			items: { type: "string" }
+		}
+	},
+	required: [
+		"originalTitle",
+		"originalArtist",
+		"searchQueries"
+	]
+};
+var TITLE_RESOLUTION_SYSTEM_INSTRUCTION = [
+	"You identify the canonical original song title and artist from messy or translated YouTube music video titles (such as Vietsub, Engsub, Pinyin, Romaji, fan-translated uploads).",
+	"For Chinese songs translated into Vietnamese/English (e.g. \"[Vietsub + Pinyin] Ta Mượn Nhân Gian Hai Lạng Mực / L(Đào Tử)\"), recover the exact Simplified Chinese song title (e.g. \"我借人间二两墨\") and artist (\"L(桃籽)\").",
+	"Always put the clean Simplified Chinese / native script title alone as the first searchQueries item so LRCLIB search matches accurately."
+].join("\n");
 // extension/geminiExtensionClient.ts
 var LRCLIB_USER_AGENT = "LyricLens Chrome Extension v1.0 (https://lrclib.net)";
+async function runExtensionModelFallback(preferredModel, execute) {
+	const chain = getModelChain(preferredModel);
+	let lastErr;
+	for (let i = 0; i < chain.length; i++) {
+		const spec = chain[i];
+		try {
+			return {
+				data: await execute(spec),
+				usedModel: spec.id
+			};
+		} catch (err) {
+			lastErr = err;
+			const msg = err instanceof Error ? err.message : String(err);
+			if (msg.includes("API_KEY_INVALID") || msg.includes("PERMISSION_DENIED")) throw err;
+			if (i === chain.length - 1) throw err;
+		}
+	}
+	throw lastErr;
+}
+async function searchLrclibQuery(q) {
+	const res = await fetch(`https://lrclib.net/api/search?${new URLSearchParams({ q }).toString()}`, { headers: { "User-Agent": LRCLIB_USER_AGENT } });
+	if (!res.ok) return [];
+	const list = await res.json();
+	if (!Array.isArray(list)) return [];
+	return [...list.filter((t) => Boolean(t.syncedLyrics)), ...list.filter((t) => !t.syncedLyrics && Boolean(t.plainLyrics))];
+}
 async function fetchLrclibInExtension(params) {
 	if (params.trackName && params.artistName) {
 		const qs = new URLSearchParams({
@@ -22088,10 +22176,34 @@ async function fetchLrclibInExtension(params) {
 		match: null,
 		candidates: []
 	};
-	const searchRes = await fetch(`https://lrclib.net/api/search?${new URLSearchParams({ q }).toString()}`, { headers: { "User-Agent": LRCLIB_USER_AGENT } });
-	if (!searchRes.ok) throw new Error(`LRCLIB search failed (${searchRes.status})`);
-	const list = await searchRes.json();
-	const sorted = [...list.filter((t) => Boolean(t.syncedLyrics)), ...list.filter((t) => !t.syncedLyrics && Boolean(t.plainLyrics))];
+	let sorted = await searchLrclibQuery(q);
+	if (sorted.length === 0 && params.apiKey && (params.rawTitle || q)) try {
+		const ai = new GoogleGenAI({ apiKey: params.apiKey });
+		const { data: interaction } = await runExtensionModelFallback("auto", (spec) => ai.interactions.create({
+			model: spec.id,
+			input: `Identify the original song title, artist, and best LRCLIB search queries for:\n${params.rawTitle || q}`,
+			system_instruction: TITLE_RESOLUTION_SYSTEM_INSTRUCTION,
+			generation_config: { thinking_level: spec.thinkingLevel },
+			response_format: {
+				type: "text",
+				mime_type: "application/json",
+				schema: TITLE_RESOLUTION_SCHEMA
+			},
+			store: false
+		}));
+		const text = interaction.output_text?.trim();
+		if (text) {
+			const resolved = JSON.parse(text);
+			const queries = Array.from(/* @__PURE__ */ new Set([...resolved.searchQueries, resolved.originalTitle])).filter(Boolean);
+			for (const candidateQuery of queries) {
+				const found = await searchLrclibQuery(candidateQuery);
+				if (found.length > 0) {
+					sorted = found;
+					break;
+				}
+			}
+		}
+	} catch {}
 	return {
 		match: sorted[0] ?? null,
 		candidates: sorted.slice(0, 10)
@@ -22099,7 +22211,7 @@ async function fetchLrclibInExtension(params) {
 }
 /**
 * Mode A batch annotation executed in the extension service worker using the user's
-* chrome.storage.local Gemini API key via @google/genai Interactions API (gemini-4-hydrogen).
+* chrome.storage.local Gemini API key with multi-model auto-failover.
 */
 async function annotateBatchInExtension(params) {
 	const ai = new GoogleGenAI({ apiKey: params.apiKey });
@@ -22109,23 +22221,25 @@ async function annotateBatchInExtension(params) {
 	}));
 	const trackHeader = [params.trackTitle, params.artist].filter(Boolean).join(" — ");
 	const prompt = `${trackHeader ? `Song: ${trackHeader}\n` : ""}Target Translation Language: ${params.targetLanguage}\n\nAnnotate all ${safeLines.length} timestamped lyric lines:\n${JSON.stringify(safeLines)}`;
-	const text = (await ai.interactions.create({
-		model: ANNOTATION_MODEL,
+	const { data: interaction, usedModel } = await runExtensionModelFallback(params.model, (spec) => ai.interactions.create({
+		model: spec.id,
 		input: prompt,
 		system_instruction: buildBatchSystemInstruction(params.targetLanguage),
-		generation_config: { thinking_level: "low" },
+		generation_config: { thinking_level: spec.thinkingLevel },
 		response_format: {
 			type: "text",
 			mime_type: "application/json",
 			schema: BATCH_ANNOTATION_SCHEMA
 		},
 		store: false
-	})).output_text?.trim();
-	if (!text) throw new Error("Empty structured output from gemini-4-hydrogen.");
+	}));
+	const text = interaction.output_text?.trim();
+	if (!text) throw new Error(`Empty structured output from ${usedModel}.`);
 	const parsed = JSON.parse(text);
 	return {
 		detectedLanguage: parsed.detectedLanguage || "Auto-detected",
 		pronunciationSystem: parsed.pronunciationSystem || "Romanization",
+		usedModel,
 		lines: safeLines.map((src, idx) => ({
 			startTimeMs: src.startTimeMs,
 			original: src.original,
@@ -22135,7 +22249,7 @@ async function annotateBatchInExtension(params) {
 	};
 }
 /**
-* Mode B single-line annotation with previous 2 lines of context via gemini-4-hydrogen.
+* Mode B single-line annotation with previous 2 lines of context and multi-model auto-failover.
 */
 async function annotateSingleLineInExtension(params) {
 	const ai = new GoogleGenAI({ apiKey: params.apiKey });
@@ -22145,19 +22259,23 @@ async function annotateSingleLineInExtension(params) {
 		`\nTarget Translation Language: ${params.targetLanguage}`,
 		`Newly finalized line:\n${params.line}`
 	].join("\n");
-	const text = (await ai.interactions.create({
-		model: ANNOTATION_MODEL,
+	const { data: interaction, usedModel } = await runExtensionModelFallback(params.model, (spec) => ai.interactions.create({
+		model: spec.id,
 		input: prompt,
 		system_instruction: buildSingleLineSystemInstruction(params.targetLanguage),
-		generation_config: { thinking_level: "low" },
+		generation_config: { thinking_level: spec.thinkingLevel },
 		response_format: {
 			type: "text",
 			mime_type: "application/json",
 			schema: SINGLE_LINE_ANNOTATION_SCHEMA
 		},
 		store: false
-	})).output_text?.trim();
-	if (!text) throw new Error("Empty line annotation from gemini-4-hydrogen.");
-	return JSON.parse(text);
+	}));
+	const text = interaction.output_text?.trim();
+	if (!text) throw new Error(`Empty line annotation from ${usedModel}.`);
+	return {
+		...JSON.parse(text),
+		usedModel
+	};
 }
 export { LIVE_TRANSCRIPTION_MODEL as a, LIVE_SESSION_ROLLOVER_MS as i, annotateSingleLineInExtension as n, GoogleGenAI as o, fetchLrclibInExtension as r, Modality as s, annotateBatchInExtension as t };

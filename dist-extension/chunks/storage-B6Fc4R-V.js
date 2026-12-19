@@ -15,6 +15,7 @@ var DEFAULT_OVERLAY_PREFS = {
 	showPronunciation: true,
 	showTranslation: true,
 	targetLanguage: "English",
+	modelPreference: "auto",
 	offsetMs: 0,
 	collapsed: false,
 	position: {

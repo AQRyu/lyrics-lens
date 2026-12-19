@@ -162,8 +162,10 @@ export function ExtensionGuideView({ onNotify }: ExtensionGuideViewProps) {
               </dd>
             </div>
             <div className="flex items-start justify-between gap-4 py-3">
-              <dt className="text-slate-400">Batch & Line Model</dt>
-              <dd className="text-right font-mono text-amber-300">gemini-4-hydrogen</dd>
+              <dt className="text-slate-400">Batch & Line Models</dt>
+              <dd className="text-right font-mono text-amber-300">
+                gemini-3.5-flash-lite · gemini-helium · gemini-4-hydrogen
+              </dd>
             </div>
             <div className="flex items-start justify-between gap-4 py-3">
               <dt className="text-slate-400">Live Audio Model</dt>

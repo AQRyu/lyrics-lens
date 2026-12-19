@@ -911,8 +911,8 @@ export class ShadowLyricsOverlay {
     this.footerEl.append(leftHint, rightHint);
 
     // Loading / Error / Empty states
-    if (isLoading) {
-      this.lastLinesSignature = 'loading';
+    if (isLoading && lines.length === 0) {
+      this.lastLinesSignature = `loading:${loadingLabel ?? ''}`;
       this.bodyEl.textContent = '';
       const skel = document.createElement('div');
       skel.className = 'll-skeleton';
@@ -931,7 +931,7 @@ export class ShadowLyricsOverlay {
       return;
     }
 
-    if (error) {
+    if (error && lines.length === 0) {
       this.lastLinesSignature = `error:${error}`;
       this.bodyEl.textContent = '';
       const errBox = document.createElement('div');
@@ -957,6 +957,8 @@ export class ShadowLyricsOverlay {
     // Check if full line list DOM needs rebuild or only active highlight update
     const signature = [
       mode,
+      isLoading ? `busy:${loadingLabel ?? ''}` : 'idle',
+      error ? `err:${error}` : 'ok',
       prefs.showOriginal,
       prefs.showPronunciation,
       prefs.showTranslation,
@@ -966,7 +968,13 @@ export class ShadowLyricsOverlay {
 
     if (signature !== this.lastLinesSignature) {
       this.lastLinesSignature = signature;
-      this.renderAllLines(lines, activeIndex, interimText);
+      this.renderAllLines(
+        lines,
+        activeIndex,
+        interimText,
+        isLoading ? loadingLabel : undefined,
+        !isLoading && error ? error : undefined
+      );
       this.lastActiveIndex = activeIndex;
       this.scrollToActiveLine(activeIndex, Boolean(interimText));
     } else if (activeIndex !== this.lastActiveIndex) {
@@ -1025,9 +1033,40 @@ export class ShadowLyricsOverlay {
     }
   }
 
-  private renderAllLines(lines: AnnotatedLine[], activeIndex: number, interimText: string): void {
+  private renderAllLines(
+    lines: AnnotatedLine[],
+    activeIndex: number,
+    interimText: string,
+    busyLabel?: string,
+    errorBanner?: string
+  ): void {
     const { prefs, mode } = this.state;
     this.bodyEl.textContent = '';
+
+    if (busyLabel) {
+      const banner = document.createElement('div');
+      banner.style.fontSize = '12px';
+      banner.style.color = '#FBBF24';
+      banner.style.padding = '7px 10px';
+      banner.style.marginBottom = '10px';
+      banner.style.borderRadius = '8px';
+      banner.style.background = 'rgba(245, 158, 11, 0.1)';
+      banner.style.border = '1px solid rgba(245, 158, 11, 0.25)';
+      banner.textContent = busyLabel;
+      this.bodyEl.appendChild(banner);
+    } else if (errorBanner) {
+      const banner = document.createElement('div');
+      banner.style.fontSize = '12px';
+      banner.style.color = '#FCA5A5';
+      banner.style.padding = '7px 10px';
+      banner.style.marginBottom = '10px';
+      banner.style.borderRadius = '8px';
+      banner.style.background = 'rgba(239, 68, 68, 0.12)';
+      banner.style.border = '1px solid rgba(239, 68, 68, 0.3)';
+      banner.style.lineHeight = '1.45';
+      banner.textContent = errorBanner;
+      this.bodyEl.appendChild(banner);
+    }
 
     lines.forEach((line, idx) => {
       const row = document.createElement('div');
@@ -1051,9 +1090,16 @@ export class ShadowLyricsOverlay {
       const head = document.createElement('div');
       head.className = 'll-line-head';
 
-      if (prefs.showOriginal) {
+      const hasVisibleAnnotated =
+        (prefs.showPronunciation && Boolean(line.pronunciation)) ||
+        (prefs.showTranslation && Boolean(line.translation));
+
+      if (prefs.showOriginal || !hasVisibleAnnotated) {
         const orig = document.createElement('div');
         orig.className = 'll-original';
+        if (!prefs.showOriginal && !hasVisibleAnnotated) {
+          orig.style.opacity = '0.65';
+        }
         orig.textContent = line.original;
         head.appendChild(orig);
       }

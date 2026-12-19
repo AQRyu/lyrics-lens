@@ -116,6 +116,59 @@ export function cleanVideoTitle(rawTitle: string): { artist: string; title: stri
   return { artist: '', title: cleaned || rawTitle.trim(), query: cleaned || rawTitle.trim() };
 }
 
+/**
+ * Extracts an 11-character YouTube video ID from standard watch, youtu.be, shorts, embed, or music URLs.
+ */
+export function extractYouTubeVideoId(input: string): string | null {
+  const trimmed = input.trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  try {
+    const url = new URL(trimmed);
+    if (url.hostname === 'youtu.be') {
+      const id = url.pathname.replace(/^\//, '').split('/')[0];
+      return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (url.hostname.includes('youtube.com')) {
+      const v = url.searchParams.get('v');
+      if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+      const parts = url.pathname.split('/').filter(Boolean);
+      if ((parts[0] === 'embed' || parts[0] === 'shorts' || parts[0] === 'live') && parts[1]) {
+        return /^[a-zA-Z0-9_-]{11}$/.test(parts[1]) ? parts[1] : null;
+      }
+    }
+  } catch {
+    // Not a valid URL
+  }
+  return null;
+}
+
+/**
+ * Converts plain un-timed lyrics into estimated evenly spaced timed lines across track duration
+ * when LRCLIB only has plainLyrics (syncedLyrics: null).
+ */
+export function parsePlainLyricsToTimedLines(
+  plainLyrics: string,
+  durationSec = 180
+): LrcLine[] {
+  const rawLines = plainLyrics
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (rawLines.length === 0) return [];
+
+  const totalMs = Math.max(30000, Math.round(durationSec * 1000));
+  const introMs = Math.min(10000, Math.round(totalMs * 0.06));
+  const outroMs = Math.min(10000, Math.round(totalMs * 0.06));
+  const usableMs = Math.max(10000, totalMs - introMs - outroMs);
+  const stepMs = usableMs / Math.max(1, rawLines.length);
+
+  return rawLines.map((original, idx) => ({
+    startTimeMs: Math.round(introMs + idx * stepMs),
+    original,
+  }));
+}
+
 export function buildCacheKey(videoId: string, targetLanguage: string): string {
   const normalizedId = videoId.trim().toLowerCase();
   const normalizedLang = targetLanguage.trim().toLowerCase();

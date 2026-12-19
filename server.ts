@@ -7,12 +7,18 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
 import {
   ANNOTATION_MODEL,
+  ANNOTATION_MODELS,
   BATCH_ANNOTATION_SCHEMA,
   LIVE_TRANSCRIPTION_MODEL,
   SINGLE_LINE_ANNOTATION_SCHEMA,
+  TITLE_RESOLUTION_SCHEMA,
+  TITLE_RESOLUTION_SYSTEM_INSTRUCTION,
   buildBatchSystemInstruction,
   buildSingleLineSystemInstruction,
+  getModelChain,
+  type AnnotationModelSpec,
 } from './src/shared/geminiSchemas.ts';
+import { extractYouTubeVideoId } from './src/shared/lrcParser.ts';
 import type { LrcLine } from './src/shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -47,22 +53,74 @@ const liveAi = new GoogleGenAI({
   },
 });
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+const modelCooldownUntil = new Map<string, number>();
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: number }).status)
+      : 0;
+  return (
+    status === 429 ||
+    msg.includes('429') ||
+    msg.includes('Rate limit') ||
+    msg.includes('RESOURCE_EXHAUSTED')
+  );
+}
+
+/**
+ * Runs a Gemini interaction across the ordered model pool (auto-failover).
+ * Skips models recently rate-limited (429) and automatically falls back to the next
+ * available model if one hits quota or transient server errors.
+ */
+async function runWithModelFallback<T>(params: {
+  preferredModel?: string;
+  onModelTry?: (spec: AnnotationModelSpec, isFailover: boolean) => void;
+  execute: (spec: AnnotationModelSpec) => Promise<T>;
+}): Promise<{ data: T; usedModel: string }> {
+  const fullChain = getModelChain(params.preferredModel);
+  const now = Date.now();
+  const ready = fullChain.filter((m) => (modelCooldownUntil.get(m.id) ?? 0) <= now);
+  const cooling = fullChain.filter((m) => (modelCooldownUntil.get(m.id) ?? 0) > now);
+
+  // If user explicitly picked a model, still try it first unless it's in 'auto' mode
+  const ordered =
+    !params.preferredModel || params.preferredModel === 'auto'
+      ? ready.length > 0
+        ? [...ready, ...cooling]
+        : fullChain
+      : [fullChain[0], ...ready.filter((m) => m.id !== fullChain[0].id), ...cooling.filter((m) => m.id !== fullChain[0].id)];
+
   let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  for (let i = 0; i < ordered.length; i++) {
+    const spec = ordered[i];
+    params.onModelTry?.(spec, i > 0);
     try {
-      return await fn();
+      const data = await params.execute(spec);
+      modelCooldownUntil.delete(spec.id);
+      return { data, usedModel: spec.id };
     } catch (err: unknown) {
       lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
       const status =
         typeof err === 'object' && err !== null && 'status' in err
           ? Number((err as { status?: number }).status)
           : 0;
-      const retryable = status === 429 || status === 503 || status === 500;
-      if (!retryable || attempt === maxAttempts) {
+
+      // Invalid API key / auth failure affects all models equally — fail immediately
+      if (status === 403 || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt - 1)));
+
+      if (isRateLimitError(err)) {
+        const cooldownMs = msg.includes('per day') ? 30 * 60 * 1000 : 2 * 60 * 1000;
+        modelCooldownUntil.set(spec.id, Date.now() + cooldownMs);
+      }
+
+      if (i === ordered.length - 1) {
+        throw err;
+      }
     }
   }
   throw lastError;
@@ -76,10 +134,11 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
       message: 'Gemini API key was rejected. Check your key in Settings > Secrets.',
     };
   }
-  if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
+  if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429') || rawMessage.includes('Rate limit')) {
     return {
       status: 429,
-      message: 'Gemini API rate limit reached. Please wait a moment and try again.',
+      message:
+        'All available Gemini Free Tier models have reached their rate limit. Try again shortly or upgrade your API key tier.',
     };
   }
   if (rawMessage.includes('GEMINI_API_KEY is not configured')) {
@@ -89,6 +148,141 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
     status: 502,
     message: rawMessage || 'Unexpected error communicating with Gemini API.',
   };
+}
+
+const resolvedTitleCache = new Map<
+  string,
+  { originalTitle: string; originalArtist: string; searchQueries: string[] }
+>();
+
+/**
+ * Extracts native-script (Chinese / Japanese / Korean) song title candidates from a YouTube video's
+ * public description line (e.g. "[Vietsub + Pinyin] ... / 我借人间二两墨 - L (桃籽), 周林枫")
+ * at zero API cost before falling back to Gemini title resolution.
+ */
+async function extractNativeQueriesFromYouTube(videoId: string): Promise<{
+  queries: string[];
+  originalTitle?: string;
+  originalArtist?: string;
+}> {
+  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return { queries: [] };
+  try {
+    const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return { queries: [] };
+    const html = await res.text();
+    const descMatch = html.match(/"attributedDescription":\{"content":"((?:[^"\\]|\\.)*)"/);
+    if (!descMatch) return { queries: [] };
+    const fullDesc = JSON.parse(`"${descMatch[1]}"`) as string;
+    const firstLines = fullDesc.split(/\r?\n/).slice(0, 4).join(' / ');
+
+    // Split on common separators and look for segments containing CJK/Kana/Hangul characters
+    const segments = firstLines
+      .split(/[\/|｜\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const nativeQueries: string[] = [];
+    let originalTitle: string | undefined;
+    let originalArtist: string | undefined;
+
+    for (const seg of segments) {
+      if (!/[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(seg)) continue;
+      // Handle "Song Title - Artist" or "Song Title — Artist"
+      const dashParts = seg.split(/\s*[-–—]\s*/).map((p) => p.trim()).filter(Boolean);
+      if (dashParts.length >= 2 && /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(dashParts[0])) {
+        const cleanSong = dashParts[0].replace(/[《》「」『』【】]/g, '').trim();
+        const cleanArtist = dashParts[1].split(/[,，、&]/)[0].trim();
+        if (cleanSong.length >= 2) {
+          originalTitle ??= cleanSong;
+          originalArtist ??= cleanArtist;
+          nativeQueries.push(cleanSong);
+          if (cleanArtist) nativeQueries.push(`${cleanSong} ${cleanArtist}`);
+        }
+      } else {
+        const cleaned = seg.replace(/[《》「」『』【】]/g, '').trim();
+        if (cleaned.length >= 2 && cleaned.length <= 40) {
+          originalTitle ??= cleaned;
+          nativeQueries.push(cleaned);
+        }
+      }
+    }
+
+    return {
+      queries: Array.from(new Set(nativeQueries)),
+      originalTitle,
+      originalArtist,
+    };
+  } catch {
+    return { queries: [] };
+  }
+}
+
+async function resolveLocalizedTitleWithGemini(rawTitle: string): Promise<{
+  originalTitle: string;
+  originalArtist: string;
+  searchQueries: string[];
+} | null> {
+  const key = rawTitle.trim().toLowerCase();
+  if (resolvedTitleCache.has(key)) {
+    return resolvedTitleCache.get(key)!;
+  }
+  if (!process.env.GEMINI_API_KEY?.trim()) return null;
+  try {
+    const { data: interaction } = await runWithModelFallback({
+      preferredModel: 'auto',
+      execute: (spec) =>
+        ai.interactions.create({
+          model: spec.id,
+          input: `Identify the original song title, artist, and best LRCLIB search queries for this video title:\n${rawTitle}`,
+          system_instruction: TITLE_RESOLUTION_SYSTEM_INSTRUCTION,
+          generation_config: { thinking_level: spec.thinkingLevel },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: TITLE_RESOLUTION_SCHEMA,
+          },
+          store: false,
+        }),
+    });
+    const text = interaction.output_text?.trim();
+    if (!text) return null;
+    const parsed = JSON.parse(text) as {
+      originalTitle: string;
+      originalArtist: string;
+      searchQueries: string[];
+    };
+    resolvedTitleCache.set(key, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function queryLrclibSearch(q: string) {
+  const searchRes = await fetch(
+    `https://lrclib.net/api/search?${new URLSearchParams({ q }).toString()}`,
+    { headers: { 'User-Agent': LRCLIB_USER_AGENT } }
+  );
+  if (!searchRes.ok) return [];
+  const list = (await searchRes.json()) as Array<{
+    id: number;
+    trackName: string;
+    artistName: string;
+    syncedLyrics?: string | null;
+    plainLyrics?: string | null;
+    duration?: number;
+  }>;
+  if (!Array.isArray(list)) return [];
+  return [
+    ...list.filter((c) => Boolean(c.syncedLyrics)),
+    ...list.filter((c) => !c.syncedLyrics && Boolean(c.plainLyrics)),
+  ];
 }
 
 async function startServer() {
@@ -102,17 +296,57 @@ async function startServer() {
       hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
       models: {
         annotation: ANNOTATION_MODEL,
+        annotationPool: ANNOTATION_MODELS.map((m) => m.id),
         liveTranscription: LIVE_TRANSCRIPTION_MODEL,
       },
     });
   });
 
-  // LRCLIB precise lookup (/api/get) with /api/search fallback
+  // YouTube oEmbed metadata lookup for pasted YouTube URLs
+  app.get('/api/youtube/oembed', async (req, res) => {
+    const rawUrl = String(req.query.url ?? '').trim();
+    const videoId = extractYouTubeVideoId(rawUrl);
+    if (!videoId) {
+      res.status(400).json({ error: 'Invalid YouTube video URL or ID.' });
+      return;
+    }
+
+    try {
+      const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      const oembedRes = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`
+      );
+      if (!oembedRes.ok) {
+        res.status(oembedRes.status).json({ error: 'Could not fetch YouTube video metadata.' });
+        return;
+      }
+      const data = (await oembedRes.json()) as {
+        title?: string;
+        author_name?: string;
+        thumbnail_url?: string;
+      };
+      res.json({
+        videoId,
+        canonicalUrl,
+        title: data.title || `YouTube Video (${videoId})`,
+        authorName: data.author_name || '',
+        thumbnailUrl: data.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to fetch YouTube metadata.',
+      });
+    }
+  });
+
+  // LRCLIB precise lookup (/api/get) with /api/search + YouTube description + Gemini native-title resolution fallback
   app.get('/api/lrclib/lookup', async (req, res) => {
     const trackName = String(req.query.track_name ?? '').trim();
     const artistName = String(req.query.artist_name ?? '').trim();
     const durationRaw = req.query.duration ? Number(req.query.duration) : undefined;
     const queryFallback = String(req.query.q ?? '').trim();
+    const rawTitle = String(req.query.raw_title ?? '').trim() || queryFallback || trackName;
+    const videoId = String(req.query.video_id ?? '').trim();
 
     if (!trackName && !queryFallback) {
       res.status(400).json({ error: 'Provide track_name or q query parameter.' });
@@ -120,7 +354,7 @@ async function startServer() {
     }
 
     try {
-      // Try exact /api/get when both track_name and artist_name are provided
+      // 1. Try exact /api/get when both track_name and artist_name are provided
       if (trackName && artistName) {
         const getParams = new URLSearchParams({
           track_name: trackName,
@@ -142,35 +376,72 @@ async function startServer() {
         }
       }
 
-      // Fallback to /api/search
-      const searchParams = new URLSearchParams();
-      if (queryFallback) {
-        searchParams.set('q', queryFallback);
-      } else {
-        searchParams.set('q', [artistName, trackName].filter(Boolean).join(' '));
+      let candidates: Awaited<ReturnType<typeof queryLrclibSearch>> = [];
+      let resolvedMeta: {
+        originalTitle: string;
+        originalArtist: string;
+        matchedQuery: string;
+      } | null = null;
+
+      const hasNativeScript = /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(
+        `${trackName} ${rawTitle}`
+      );
+
+      // 2. Zero-quota YouTube description extraction FIRST when video title is Latin/translated (e.g. Vietsub/Engsub)
+      //    so LRCLIB matches the original Chinese/Japanese/Korean lyrics rather than a translated fan upload.
+      if (videoId && !hasNativeScript) {
+        const ytNative = await extractNativeQueriesFromYouTube(videoId);
+        for (const q of ytNative.queries) {
+          const found = await queryLrclibSearch(q);
+          if (found.length > 0) {
+            candidates = found;
+            resolvedMeta = {
+              originalTitle: ytNative.originalTitle || found[0].trackName,
+              originalArtist: ytNative.originalArtist || found[0].artistName,
+              matchedQuery: q,
+            };
+            break;
+          }
+        }
       }
 
-      const searchRes = await fetch(`https://lrclib.net/api/search?${searchParams.toString()}`, {
-        headers: { 'User-Agent': LRCLIB_USER_AGENT },
-      });
-
-      if (!searchRes.ok) {
-        res.status(searchRes.status).json({ error: `LRCLIB search failed (${searchRes.status}).` });
-        return;
+      // 3. Fallback to /api/search with the provided title/query
+      if (candidates.length === 0) {
+        const initialQuery = queryFallback || [artistName, trackName].filter(Boolean).join(' ');
+        candidates = await queryLrclibSearch(initialQuery);
       }
 
-      const candidates = (await searchRes.json()) as Array<{
-        syncedLyrics?: string | null;
-        plainLyrics?: string | null;
-      }>;
-      const syncedFirst = [
-        ...candidates.filter((c) => Boolean(c.syncedLyrics)),
-        ...candidates.filter((c) => !c.syncedLyrics && Boolean(c.plainLyrics)),
-      ];
+      // 4. Smart fallback: resolve original native song title & artist via gemini-4-hydrogen and retry LRCLIB
+      if (candidates.length === 0 && rawTitle) {
+        const resolved = await resolveLocalizedTitleWithGemini(rawTitle);
+        if (resolved) {
+          const queries = Array.from(
+            new Set([
+              ...resolved.searchQueries,
+              resolved.originalTitle,
+              `${resolved.originalArtist} ${resolved.originalTitle}`.trim(),
+            ])
+          ).filter(Boolean);
+
+          for (const q of queries) {
+            const found = await queryLrclibSearch(q);
+            if (found.length > 0) {
+              candidates = found;
+              resolvedMeta = {
+                originalTitle: resolved.originalTitle,
+                originalArtist: resolved.originalArtist,
+                matchedQuery: q,
+              };
+              break;
+            }
+          }
+        }
+      }
 
       res.json({
-        match: syncedFirst[0] ?? null,
-        candidates: syncedFirst.slice(0, 12),
+        match: candidates[0] ?? null,
+        candidates: candidates.slice(0, 12),
+        resolvedMeta,
       });
     } catch (err) {
       res.status(502).json({
@@ -205,15 +476,213 @@ async function startServer() {
     }
   });
 
-  // Mode A: Single batch call to gemini-4-hydrogen with Structured Output JSON Schema
-  app.post('/api/annotate/batch', async (req, res) => {
+  // Helper: deduplicate repeated chorus lines before sending to Gemini, then map back to all timestamps
+  function deduplicateLrcLines(lines: LrcLine[]) {
+    const safeLines = lines.slice(0, 220).map((l) => ({
+      startTimeMs: Math.max(0, Math.round(Number(l.startTimeMs) || 0)),
+      original: String(l.original ?? '').trim(),
+    }));
+    const seen = new Map<string, { startTimeMs: number; original: string }>();
+    for (const item of safeLines) {
+      if (item.original && !seen.has(item.original)) {
+        seen.set(item.original, item);
+      }
+    }
+    return { safeLines, uniqueLines: Array.from(seen.values()) };
+  }
+
+  function mapAnnotationsBack(
+    safeLines: Array<{ startTimeMs: number; original: string }>,
+    uniqueLines: Array<{ startTimeMs: number; original: string }>,
+    parsed: {
+      detectedLanguage?: string;
+      pronunciationSystem?: string;
+      lines?: Array<{
+        startTimeMs?: number;
+        original?: string;
+        pronunciation?: string;
+        translation?: string;
+      }>;
+    }
+  ) {
+    const byOriginal = new Map<string, { pronunciation: string; translation: string }>();
+    uniqueLines.forEach((u, idx) => {
+      const m = parsed.lines?.[idx];
+      if (m) {
+        byOriginal.set(u.original, {
+          pronunciation: m.pronunciation ?? '',
+          translation: m.translation ?? '',
+        });
+      }
+    });
+    // Also index by model's returned original string as secondary lookup
+    for (const m of parsed.lines ?? []) {
+      if (m.original && !byOriginal.has(m.original)) {
+        byOriginal.set(m.original, {
+          pronunciation: m.pronunciation ?? '',
+          translation: m.translation ?? '',
+        });
+      }
+    }
+
+    return {
+      detectedLanguage: parsed.detectedLanguage || 'Auto-detected',
+      pronunciationSystem: parsed.pronunciationSystem || 'Romanization',
+      lines: safeLines.map((src) => {
+        const hit = byOriginal.get(src.original);
+        return {
+          startTimeMs: src.startTimeMs,
+          original: src.original,
+          pronunciation: hit?.pronunciation ?? '',
+          translation: hit?.translation ?? '',
+        };
+      }),
+    };
+  }
+
+  // Mode A (SSE Progress Wrapper): Runs structured-output Gemini with smart multi-model auto-failover
+  // while emitting 2s SSE progress & keepalive events so reverse proxies never time out.
+  app.post('/api/annotate/batch-stream', async (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const writeEvent = (eventName: string, payload: unknown) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const startedAt = Date.now();
+    let totalCount = 0;
+    let uniqueCount = 0;
+    let activeModelId: string = ANNOTATION_MODEL;
+
+    const progressTicker = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+        writeEvent('progress', {
+          stage: 'annotating',
+          model: activeModelId,
+          elapsedSec,
+          totalLines: totalCount,
+          uniqueLines: uniqueCount,
+        });
+      }
+    }, 2000);
+
     try {
       getApiKey();
-      const { lines, targetLanguage = 'English', trackTitle, artist } = req.body as {
+      const {
+        lines,
+        targetLanguage = 'English',
+        trackTitle,
+        artist,
+        model = 'auto',
+      } = req.body as {
         lines?: LrcLine[];
         targetLanguage?: string;
         trackTitle?: string;
         artist?: string;
+        model?: string;
+      };
+
+      if (!Array.isArray(lines) || lines.length === 0) {
+        writeEvent('error', { error: 'lines must be a non-empty array of LrcLine objects.' });
+        res.end();
+        return;
+      }
+
+      const { safeLines, uniqueLines } = deduplicateLrcLines(lines);
+      if (uniqueLines.length === 0) {
+        writeEvent('error', { error: 'No non-empty lyric lines were provided.' });
+        res.end();
+        return;
+      }
+
+      totalCount = safeLines.length;
+      uniqueCount = uniqueLines.length;
+
+      const trackContext = [trackTitle, artist].filter(Boolean).join(' — ');
+      const inputPrompt = `${trackContext ? `Song: ${trackContext}\n` : ''}Target Translation Language: ${targetLanguage}\n\nAnnotate all ${uniqueLines.length} unique lyric lines below in one batch:\n${JSON.stringify(uniqueLines)}`;
+
+      const { data: interaction, usedModel } = await runWithModelFallback({
+        preferredModel: model,
+        onModelTry: (spec, isFailover) => {
+          activeModelId = spec.id;
+          writeEvent('progress', {
+            stage: isFailover ? 'failover' : 'annotating',
+            model: spec.id,
+            elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+            totalLines: totalCount,
+            uniqueLines: uniqueCount,
+          });
+        },
+        execute: (spec) =>
+          ai.interactions.create({
+            model: spec.id,
+            input: inputPrompt,
+            system_instruction: buildBatchSystemInstruction(targetLanguage),
+            generation_config: {
+              thinking_level: spec.thinkingLevel,
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: BATCH_ANNOTATION_SCHEMA,
+            },
+            store: false,
+          }),
+      });
+
+      if (clientClosed) return;
+
+      const trimmed = interaction.output_text?.trim();
+      if (!trimmed) {
+        writeEvent('error', { error: 'Empty structured response from Gemini.' });
+        res.end();
+        return;
+      }
+
+      const parsed = JSON.parse(trimmed);
+      const result = {
+        ...mapAnnotationsBack(safeLines, uniqueLines, parsed),
+        usedModel,
+      };
+      writeEvent('complete', result);
+      res.end();
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      writeEvent('error', { error: formatted.message });
+      res.end();
+    } finally {
+      clearInterval(progressTicker);
+    }
+  });
+
+  // Mode A (Standard JSON): Single batch call with deduplication & multi-model failover
+  app.post('/api/annotate/batch', async (req, res) => {
+    try {
+      getApiKey();
+      const {
+        lines,
+        targetLanguage = 'English',
+        trackTitle,
+        artist,
+        model = 'auto',
+      } = req.body as {
+        lines?: LrcLine[];
+        targetLanguage?: string;
+        trackTitle?: string;
+        artist?: string;
+        model?: string;
       };
 
       if (!Array.isArray(lines) || lines.length === 0) {
@@ -221,31 +690,28 @@ async function startServer() {
         return;
       }
 
-      const safeLines = lines.slice(0, 220).map((l) => ({
-        startTimeMs: Math.max(0, Math.round(Number(l.startTimeMs) || 0)),
-        original: String(l.original ?? '').trim(),
-      }));
-
-      const promptLines = JSON.stringify(safeLines);
+      const { safeLines, uniqueLines } = deduplicateLrcLines(lines);
       const trackContext = [trackTitle, artist].filter(Boolean).join(' — ');
-      const inputPrompt = `${trackContext ? `Song: ${trackContext}\n` : ''}Target Translation Language: ${targetLanguage}\n\nAnnotate all ${safeLines.length} timestamped lyric lines below in one batch:\n${promptLines}`;
+      const inputPrompt = `${trackContext ? `Song: ${trackContext}\n` : ''}Target Translation Language: ${targetLanguage}\n\nAnnotate all ${uniqueLines.length} unique lyric lines below in one batch:\n${JSON.stringify(uniqueLines)}`;
 
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: ANNOTATION_MODEL,
-          input: inputPrompt,
-          system_instruction: buildBatchSystemInstruction(targetLanguage),
-          generation_config: {
-            thinking_level: 'low',
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: BATCH_ANNOTATION_SCHEMA,
-          },
-          store: false,
-        })
-      );
+      const { data: interaction, usedModel } = await runWithModelFallback({
+        preferredModel: model,
+        execute: (spec) =>
+          ai.interactions.create({
+            model: spec.id,
+            input: inputPrompt,
+            system_instruction: buildBatchSystemInstruction(targetLanguage),
+            generation_config: {
+              thinking_level: spec.thinkingLevel,
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: BATCH_ANNOTATION_SCHEMA,
+            },
+            store: false,
+          }),
+      });
 
       const rawText = interaction.output_text?.trim();
       if (!rawText) {
@@ -253,32 +719,10 @@ async function startServer() {
         return;
       }
 
-      const parsed = JSON.parse(rawText) as {
-        detectedLanguage: string;
-        pronunciationSystem: string;
-        lines: Array<{
-          startTimeMs: number;
-          original: string;
-          pronunciation: string;
-          translation: string;
-        }>;
-      };
-
-      // Guarantee timestamp alignment even if the model subtly alters a millisecond value
-      const alignedLines = safeLines.map((inputLine, idx) => {
-        const modelLine = parsed.lines?.[idx];
-        return {
-          startTimeMs: inputLine.startTimeMs,
-          original: inputLine.original,
-          pronunciation: modelLine?.pronunciation ?? '',
-          translation: modelLine?.translation ?? '',
-        };
-      });
-
+      const parsed = JSON.parse(rawText);
       res.json({
-        detectedLanguage: parsed.detectedLanguage || 'Auto-detected',
-        pronunciationSystem: parsed.pronunciationSystem || 'Romanization',
-        lines: alignedLines,
+        ...mapAnnotationsBack(safeLines, uniqueLines, parsed),
+        usedModel,
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -286,14 +730,20 @@ async function startServer() {
     }
   });
 
-  // Mode B: Annotate finalized live lyric line with previous 2 lines of context
+  // Mode B: Annotate finalized live lyric line with previous 2 lines of context + multi-model failover
   app.post('/api/annotate/line', async (req, res) => {
     try {
       getApiKey();
-      const { line, previousLines = [], targetLanguage = 'English' } = req.body as {
+      const {
+        line,
+        previousLines = [],
+        targetLanguage = 'English',
+        model = 'auto',
+      } = req.body as {
         line?: string;
         previousLines?: string[];
         targetLanguage?: string;
+        model?: string;
       };
 
       const cleanedLine = String(line ?? '').trim();
@@ -314,22 +764,24 @@ async function startServer() {
         `Newly finalized line to annotate:\n${cleanedLine}`,
       ].join('\n');
 
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: ANNOTATION_MODEL,
-          input: prompt,
-          system_instruction: buildSingleLineSystemInstruction(targetLanguage),
-          generation_config: {
-            thinking_level: 'low',
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: SINGLE_LINE_ANNOTATION_SCHEMA,
-          },
-          store: false,
-        })
-      );
+      const { data: interaction, usedModel } = await runWithModelFallback({
+        preferredModel: model,
+        execute: (spec) =>
+          ai.interactions.create({
+            model: spec.id,
+            input: prompt,
+            system_instruction: buildSingleLineSystemInstruction(targetLanguage),
+            generation_config: {
+              thinking_level: spec.thinkingLevel,
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: SINGLE_LINE_ANNOTATION_SCHEMA,
+            },
+            store: false,
+          }),
+      });
 
       const rawText = interaction.output_text?.trim();
       if (!rawText) {
@@ -338,7 +790,7 @@ async function startServer() {
       }
 
       const parsed = JSON.parse(rawText);
-      res.json(parsed);
+      res.json({ ...parsed, usedModel });
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
