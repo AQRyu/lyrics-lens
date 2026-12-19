@@ -43,12 +43,23 @@ export function saveCachedTrack(track: AnnotatedTrack): void {
     localStorage.setItem(track.cacheKey, JSON.stringify(track));
     const idx = readIndex();
     idx.unshift(track.cacheKey);
-    // Keep up to 40 cached songs in localStorage
-    const trimmed = Array.from(new Set(idx)).slice(0, 40);
+    // Keep up to 200 saved songs in localStorage
+    const trimmed = Array.from(new Set(idx)).slice(0, 200);
     writeIndex(trimmed);
   } catch {
     // Ignore storage quota errors
   }
+}
+
+export function updateCachedTrackOffset(
+  videoId: string,
+  targetLanguage: string,
+  offsetMs: number
+): void {
+  if (!videoId) return;
+  const existing = getCachedTrack(videoId, targetLanguage);
+  if (!existing) return;
+  saveCachedTrack({ ...existing, offsetMs });
 }
 
 export function listCachedTracks(): AnnotatedTrack[] {

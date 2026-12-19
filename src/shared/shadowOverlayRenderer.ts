@@ -24,6 +24,9 @@ export interface OverlayState {
   isLoading: boolean;
   loadingLabel?: string;
   error?: string | null;
+  isSavedFromCache?: boolean;
+  emptyPrompt?: string;
+  emptyActionLabel?: string;
   prefs: OverlayPreferences;
 }
 
@@ -31,6 +34,7 @@ export interface OverlayCallbacks {
   onUpdatePrefs: (partial: Partial<OverlayPreferences>) => void;
   onTargetLanguageChange: (language: string) => void;
   onSeekToMs?: (ms: number) => void;
+  onLoadCurrentSong?: () => void;
   onCopySuccess?: (message: string) => void;
   onClose?: () => void;
 }
@@ -856,6 +860,7 @@ export class ShadowLyricsOverlay {
     } else if (track?.detectedLanguage) {
       metaParts.push(track.detectedLanguage);
       if (track.pronunciationSystem) metaParts.push(track.pronunciationSystem);
+      if (nextState.isSavedFromCache) metaParts.push('Saved');
     }
     this.metaEl.textContent = metaParts.join(' · ');
 
@@ -942,14 +947,40 @@ export class ShadowLyricsOverlay {
     }
 
     if (lines.length === 0 && !interimText) {
-      this.lastLinesSignature = 'empty';
+      const emptySig = `empty:${nextState.emptyPrompt ?? ''}:${nextState.emptyActionLabel ?? ''}`;
+      if (this.lastLinesSignature === emptySig) return;
+      this.lastLinesSignature = emptySig;
       this.bodyEl.textContent = '';
       const empty = document.createElement('div');
       empty.className = 'll-empty';
-      empty.textContent =
-        mode === 'live'
+      const msg = document.createElement('div');
+      msg.textContent =
+        nextState.emptyPrompt ||
+        (mode === 'live'
           ? 'Listening for vocals — spoken or sung lyrics will appear here in real time.'
-          : 'Select a sample track or search LRCLIB to load synced multilingual lyrics.';
+          : 'Select a sample track or search LRCLIB to load synced multilingual lyrics.');
+      empty.appendChild(msg);
+
+      if (nextState.emptyActionLabel && this.callbacks.onLoadCurrentSong) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = nextState.emptyActionLabel;
+        btn.style.marginTop = '12px';
+        btn.style.padding = '7px 14px';
+        btn.style.borderRadius = '8px';
+        btn.style.border = 'none';
+        btn.style.background = '#F59E0B';
+        btn.style.color = '#0B0D11';
+        btn.style.fontFamily = 'inherit';
+        btn.style.fontSize = '12px';
+        btn.style.fontWeight = '600';
+        btn.style.cursor = 'pointer';
+        btn.addEventListener('click', () => {
+          this.callbacks.onLoadCurrentSong?.();
+        });
+        empty.appendChild(btn);
+      }
+
       this.bodyEl.appendChild(empty);
       return;
     }

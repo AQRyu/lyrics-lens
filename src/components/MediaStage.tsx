@@ -21,6 +21,8 @@ import { YouTubeEmbedPlayer, type YouTubePlayerHandle } from './YouTubeEmbedPlay
 
 export interface ActiveYouTubeVideo {
   videoId: string;
+  playlistId?: string;
+  loadKey: string;
   url: string;
   title: string;
   authorName: string;
@@ -32,6 +34,7 @@ interface MediaStageProps {
   youtubeUrlInput: string;
   onYoutubeUrlInputChange: (val: string) => void;
   onLoadYouTubeUrl: (url: string) => void;
+  onYouTubeVideoChange?: (info: { videoId: string; title: string; author: string }) => void;
   isLoadingYouTube: boolean;
   uploadedMedia: { url: string; name: string; isVideo: boolean } | null;
   audioUrl: string | null;
@@ -64,6 +67,7 @@ export function MediaStage({
   youtubeUrlInput,
   onYoutubeUrlInputChange,
   onLoadYouTubeUrl,
+  onYouTubeVideoChange,
   isLoadingYouTube,
   uploadedMedia,
   audioUrl,
@@ -148,9 +152,12 @@ export function MediaStage({
           <YouTubeEmbedPlayer
             ref={ytPlayerRef}
             videoId={activeYouTube.videoId}
+            playlistId={activeYouTube.playlistId}
+            loadKey={activeYouTube.loadKey}
             onTimeUpdate={onTimeUpdate}
             onDurationChange={onLoadedMetadata}
             onPlayingChange={onPlayingChange}
+            onVideoChange={onYouTubeVideoChange}
           />
         ) : uploadedMedia?.isVideo ? (
           <video

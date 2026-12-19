@@ -9,9 +9,12 @@ export interface YouTubePlayerHandle {
 
 interface YouTubeEmbedPlayerProps {
   videoId: string;
+  playlistId?: string;
+  loadKey?: string;
   onTimeUpdate: (ms: number) => void;
   onDurationChange: (durationMs: number) => void;
   onPlayingChange: (playing: boolean) => void;
+  onVideoChange?: (info: { videoId: string; title: string; author: string }) => void;
 }
 
 interface YTPlayerInstance {
@@ -23,6 +26,7 @@ interface YTPlayerInstance {
   getCurrentTime: () => number;
   getDuration: () => number;
   getPlayerState: () => number;
+  getVideoData?: () => { video_id?: string; title?: string; author?: string };
   destroy: () => void;
 }
 
@@ -78,13 +82,27 @@ function loadYouTubeIframeApi(): Promise<void> {
 }
 
 export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPlayerProps>(
-  function YouTubeEmbedPlayer({ videoId, onTimeUpdate, onDurationChange, onPlayingChange }, ref) {
+  function YouTubeEmbedPlayer(
+    { videoId, playlistId, loadKey, onTimeUpdate, onDurationChange, onPlayingChange, onVideoChange },
+    ref
+  ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const playerRef = useRef<YTPlayerInstance | null>(null);
     const pollTimerRef = useRef<number | null>(null);
+    const lastReportedVideoIdRef = useRef<string>(videoId);
 
-    const callbacksRef = useRef({ onTimeUpdate, onDurationChange, onPlayingChange });
-    callbacksRef.current = { onTimeUpdate, onDurationChange, onPlayingChange };
+    const callbacksRef = useRef({
+      onTimeUpdate,
+      onDurationChange,
+      onPlayingChange,
+      onVideoChange,
+    });
+    callbacksRef.current = {
+      onTimeUpdate,
+      onDurationChange,
+      onPlayingChange,
+      onVideoChange,
+    };
 
     useImperativeHandle(ref, () => ({
       play: () => playerRef.current?.playVideo(),
@@ -99,8 +117,33 @@ export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPl
       },
     }));
 
+    // Mount/remount ONLY when loadKey (explicit new URL load) changes — NOT when playlist advances internally
+    const mountIdentity = loadKey || `${videoId}:${playlistId || ''}`;
+    const initialVideoRef = useRef({ videoId, playlistId });
+    initialVideoRef.current = { videoId, playlistId };
+
     useEffect(() => {
       let cancelled = false;
+      const startVideoId = initialVideoRef.current.videoId;
+      const startPlaylistId = initialVideoRef.current.playlistId;
+      lastReportedVideoIdRef.current = startVideoId;
+
+      const inspectActiveVideo = (target: YTPlayerInstance) => {
+        try {
+          const data = target.getVideoData?.();
+          const currentId = data?.video_id?.trim();
+          if (currentId && currentId !== lastReportedVideoIdRef.current) {
+            lastReportedVideoIdRef.current = currentId;
+            callbacksRef.current.onVideoChange?.({
+              videoId: currentId,
+              title: data?.title?.trim() || '',
+              author: data?.author?.trim() || '',
+            });
+          }
+        } catch {
+          // Ignore transient YT iframe API read errors
+        }
+      };
 
       const mount = async () => {
         await loadYouTubeIframeApi();
@@ -112,25 +155,33 @@ export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPl
         target.style.height = '100%';
         containerRef.current.appendChild(target);
 
+        const playerVars: Record<string, string | number> = {
+          rel: 0,
+          modestbranding: 1,
+          playsinline: 1,
+          enablejsapi: 1,
+          origin: window.location.origin,
+        };
+        if (startPlaylistId) {
+          playerVars.list = startPlaylistId;
+          playerVars.listType = 'playlist';
+        }
+
         const player = new window.YT.Player(target, {
-          videoId,
+          videoId: startVideoId,
           width: '100%',
           height: '100%',
-          playerVars: {
-            rel: 0,
-            modestbranding: 1,
-            playsinline: 1,
-            enablejsapi: 1,
-            origin: window.location.origin,
-          },
+          playerVars,
           events: {
             onReady: (e) => {
               const dur = e.target.getDuration();
               if (Number.isFinite(dur) && dur > 0) {
                 callbacksRef.current.onDurationChange(dur * 1000);
               }
+              inspectActiveVideo(e.target);
             },
             onStateChange: (e) => {
+              inspectActiveVideo(e.target);
               const state = e.data;
               const playing = state === 1; // YT.PlayerState.PLAYING
               callbacksRef.current.onPlayingChange(playing);
@@ -146,11 +197,12 @@ export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPl
               }
               if (playing) {
                 pollTimerRef.current = window.setInterval(() => {
+                  inspectActiveVideo(e.target);
                   const t = e.target.getCurrentTime();
                   if (Number.isFinite(t)) {
                     callbacksRef.current.onTimeUpdate(t * 1000);
                   }
-                }, 120);
+                }, 140);
               } else {
                 const t = e.target.getCurrentTime();
                 if (Number.isFinite(t)) {
@@ -179,7 +231,7 @@ export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPl
         }
         playerRef.current = null;
       };
-    }, [videoId]);
+    }, [mountIdentity]);
 
     return <div ref={containerRef} className="h-full w-full bg-black" />;
   }

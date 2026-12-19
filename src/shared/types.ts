@@ -44,6 +44,7 @@ export interface AnnotatedTrack {
   pronunciationSystem: string;
   targetLanguage: string;
   usedModel?: string;
+  offsetMs?: number;
   lines: AnnotatedLine[];
   cachedAt: number;
 }
@@ -65,6 +66,7 @@ export interface OverlayPreferences {
   showTranslation: boolean;
   targetLanguage: string;
   modelPreference?: string;
+  autoFetchNewSongs?: boolean;
   offsetMs: number;
   collapsed: boolean;
   position: {
@@ -122,6 +124,7 @@ export const DEFAULT_OVERLAY_PREFS: OverlayPreferences = {
   showTranslation: true,
   targetLanguage: 'English',
   modelPreference: 'auto',
+  autoFetchNewSongs: false,
   offsetMs: 0,
   collapsed: false,
   position: { x: 24, y: 24 },

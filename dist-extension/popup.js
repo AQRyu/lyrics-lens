@@ -1,8 +1,9 @@
-import { a as TARGET_LANGUAGES, i as setExtensionApiKey, n as getExtensionOverlayPrefs, r as saveExtensionOverlayPrefs, t as getExtensionApiKey } from "./chunks/storage-B6Fc4R-V.js";
+import { a as TARGET_LANGUAGES, i as setExtensionApiKey, n as getExtensionOverlayPrefs, r as saveExtensionOverlayPrefs, t as getExtensionApiKey } from "./chunks/storage-CNOnb61m.js";
 // extension/popup.ts
 var apiKeyInput = document.getElementById("apiKeyInput");
 var saveKeyBtn = document.getElementById("saveKeyBtn");
 var targetLangSelect = document.getElementById("targetLangSelect");
+var autoFetchToggle = document.getElementById("autoFetchToggle");
 var songQueryInput = document.getElementById("songQueryInput");
 var fetchLrcBtn = document.getElementById("fetchLrcBtn");
 var startLiveBtn = document.getElementById("startLiveBtn");
@@ -23,6 +24,7 @@ async function initPopup() {
 	const [savedKey, prefs] = await Promise.all([getExtensionApiKey(), getExtensionOverlayPrefs()]);
 	if (savedKey) apiKeyInput.value = savedKey;
 	targetLangSelect.value = prefs.targetLanguage;
+	autoFetchToggle.checked = Boolean(prefs.autoFetchNewSongs);
 }
 saveKeyBtn.addEventListener("click", async () => {
 	const key = apiKeyInput.value.trim();
@@ -37,8 +39,12 @@ targetLangSelect.addEventListener("change", async () => {
 	await saveExtensionOverlayPrefs({ targetLanguage: targetLangSelect.value });
 	setStatus(`Target language set to ${targetLangSelect.value}.`, "ok");
 });
+autoFetchToggle.addEventListener("change", async () => {
+	await saveExtensionOverlayPrefs({ autoFetchNewSongs: autoFetchToggle.checked });
+	setStatus(autoFetchToggle.checked ? "Auto-fetch enabled for new playlist songs." : "Saved songs reload automatically; new songs wait for click.", "ok");
+});
 fetchLrcBtn.addEventListener("click", async () => {
-	setStatus("Searching LRCLIB and annotating with gemini-4-hydrogen...");
+	setStatus("Loading saved lyrics or annotating & saving for this song...");
 	const res = await chrome.runtime.sendMessage({
 		type: "LYRICLENS_TRIGGER_LRC_SEARCH",
 		title: songQueryInput.value.trim(),

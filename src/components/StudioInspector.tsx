@@ -32,6 +32,8 @@ interface StudioInspectorProps {
   onTargetLanguageChange: (lang: string) => void;
   modelPreference: string;
   onModelPreferenceChange: (model: string) => void;
+  autoFetchNewSongs: boolean;
+  onAutoFetchNewSongsChange: (enabled: boolean) => void;
   isSearchingLrc: boolean;
   isAnnotating: boolean;
   lrcResults: LrclibTrack[];
@@ -62,6 +64,8 @@ export function StudioInspector({
   onTargetLanguageChange,
   modelPreference,
   onModelPreferenceChange,
+  autoFetchNewSongs,
+  onAutoFetchNewSongsChange,
   isSearchingLrc,
   isAnnotating,
   lrcResults,
@@ -196,6 +200,32 @@ export function StudioInspector({
             ))}
           </select>
         </label>
+
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-[#0B0D11] px-3 py-2">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-200">Playlist Memory</div>
+            <div className="text-[11px] text-slate-400">
+              {autoFetchNewSongs
+                ? 'Auto-fetch new songs once & save forever'
+                : 'Saved songs load instantly · Manual fetch for new'}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoFetchNewSongs}
+            onClick={() => onAutoFetchNewSongsChange(!autoFetchNewSongs)}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+              autoFetchNewSongs ? 'bg-amber-500' : 'bg-white/15'
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[#0B0D11] transition-transform ${
+                autoFetchNewSongs ? 'translate-x-4.5' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
       </div>
 
       {/* Mode A: Synced LRC + Batch AI Annotation */}

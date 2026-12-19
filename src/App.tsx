@@ -15,6 +15,7 @@ import { synthesizeSampleTrackWavUrl } from './shared/audioSynth.ts';
 import {
   buildCacheKey,
   cleanVideoTitle,
+  extractYouTubePlaylistId,
   parseLrc,
   parsePlainLyricsToTimedLines,
 } from './shared/lrcParser.ts';
@@ -32,6 +33,7 @@ import {
   loadOverlayPreferences,
   saveCachedTrack,
   saveOverlayPreferences,
+  updateCachedTrackOffset,
 } from './services/cacheStore.ts';
 import { LiveAudioBridge, type LiveAudioInputSource } from './services/liveAudioBridge.ts';
 import { MediaStage, type ActiveYouTubeVideo } from './components/MediaStage.tsx';
@@ -226,6 +228,13 @@ export default function App() {
           setWasFromCache(true);
           setIsAnnotating(false);
           setLoadingLabel('');
+          if (typeof cached.offsetMs === 'number') {
+            setPrefs((prev) => {
+              const next = { ...prev, offsetMs: cached.offsetMs ?? 0 };
+              saveOverlayPreferences(next);
+              return next;
+            });
+          }
           return;
         }
       }
@@ -290,6 +299,7 @@ export default function App() {
           pronunciationSystem: response.pronunciationSystem || instantPron.pronunciationSystem,
           targetLanguage: params.targetLanguage,
           usedModel: response.usedModel,
+          offsetMs: prefs.offsetMs,
           cachedAt: Date.now(),
           lines: response.lines.map((line, index) => ({
             id: `${params.videoId}-${index}-${line.startTimeMs}`,
@@ -366,11 +376,102 @@ export default function App() {
     [durationMs, notify, runBatchAnnotation]
   );
 
+  // Fetch & annotate a specific YouTube song by videoId + title (checks per-song cache first)
+  const fetchLyricsForYouTubeSong = useCallback(
+    async (
+      videoId: string,
+      title: string,
+      targetLang: string,
+      options?: { forceFetch?: boolean }
+    ) => {
+      const canonicalId = `yt:${videoId}`;
+
+      if (!options?.forceFetch) {
+        const cached = getCachedTrack(canonicalId, targetLang);
+        if (cached) {
+          setActiveTrack(cached);
+          setWasFromCache(true);
+          setErrorMessage(null);
+          setCurrentParsedLines(
+            cached.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
+          );
+          setPrefs((prev) => {
+            const next = { ...prev, offsetMs: cached.offsetMs ?? 0 };
+            saveOverlayPreferences(next);
+            return next;
+          });
+          notify(`Restored saved lyrics for "${cached.title}" (0 API calls)`);
+          return;
+        }
+      }
+
+      setIsSearchingLrc(true);
+      setErrorMessage(null);
+      setLrcResults([]);
+      setLoadingLabel('Resolving song title & fetching lyrics...');
+
+      try {
+        let resolvedTitle = title;
+        if (!resolvedTitle) {
+          try {
+            const meta = await fetchYouTubeOembed(videoId);
+            resolvedTitle = meta.title;
+            setTitleInput(meta.title);
+            setActiveYouTube((prev) =>
+              prev && prev.videoId === videoId
+                ? { ...prev, title: meta.title, authorName: meta.authorName }
+                : prev
+            );
+          } catch {
+            // Continue with available title
+          }
+        }
+
+        const cleaned = cleanVideoTitle(resolvedTitle || videoId);
+        const { match, candidates, resolvedMeta } = await lookupLrclibTrack({
+          trackName: cleaned.title || resolvedTitle || videoId,
+          artistName: cleaned.artist || undefined,
+          query: cleaned.query,
+          rawTitle: resolvedTitle || videoId,
+          videoId,
+        });
+
+        setLrcResults(candidates);
+
+        if (match) {
+          if (resolvedMeta) {
+            setTitleInput(resolvedMeta.originalTitle);
+            setArtistInput(resolvedMeta.originalArtist);
+          }
+          await applyLrclibMatch(
+            match,
+            canonicalId,
+            targetLang,
+            resolvedMeta
+              ? `Resolved to "${resolvedMeta.originalTitle}" by ${resolvedMeta.originalArtist}`
+              : undefined
+          );
+        } else {
+          setActiveTrack(null);
+          setErrorMessage(
+            'Could not find lyrics on LRCLIB for this video. Edit the title manually, paste .lrc lines, or switch to Live Audio.'
+          );
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to load lyrics for video.');
+      } finally {
+        setIsSearchingLrc(false);
+        setLoadingLabel('');
+      }
+    },
+    [applyLrclibMatch, notify]
+  );
+
   const handleLoadYouTubeUrl = useCallback(
     async (urlStr: string, overrideLang?: string) => {
       const targetLang = overrideLang || prefs.targetLanguage;
+      const playlistId = extractYouTubePlaylistId(urlStr) ?? undefined;
       setIsLoadingYouTube(true);
-      setIsSearchingLrc(true);
       setErrorMessage(null);
       setLrcResults([]);
       setMode('lrc');
@@ -388,6 +489,8 @@ export default function App() {
         setActiveSample(null);
         setActiveYouTube({
           videoId: meta.videoId,
+          playlistId,
+          loadKey: `${meta.videoId}:${playlistId || ''}:${Date.now()}`,
           url: meta.canonicalUrl,
           title: meta.title,
           authorName: meta.authorName,
@@ -398,64 +501,83 @@ export default function App() {
         setArtistInput('');
         setCurrentVideoId(`yt:${meta.videoId}`);
 
-        // Check local cache for this YouTube video first
-        const cached = getCachedTrack(`yt:${meta.videoId}`, targetLang);
-        if (cached) {
-          setActiveTrack(cached);
-          setWasFromCache(true);
-          setCurrentParsedLines(
-            cached.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
-          );
-          notify(`Loaded cached lyrics for "${cached.title}"`);
-          return;
-        }
-
-        setLoadingLabel(`Resolving song title & fetching lyrics for YouTube video...`);
-        const cleaned = cleanVideoTitle(meta.title);
-        const { match, candidates, resolvedMeta } = await lookupLrclibTrack({
-          trackName: cleaned.title || meta.title,
-          artistName: cleaned.artist || undefined,
-          query: cleaned.query,
-          rawTitle: meta.title,
-          videoId: meta.videoId,
-        });
-
-        setLrcResults(candidates);
-
-        if (match) {
-          if (resolvedMeta) {
-            setTitleInput(resolvedMeta.originalTitle);
-            setArtistInput(resolvedMeta.originalArtist);
-          }
-          await applyLrclibMatch(
-            match,
-            `yt:${meta.videoId}`,
-            targetLang,
-            resolvedMeta
-              ? `Resolved to "${resolvedMeta.originalTitle}" by ${resolvedMeta.originalArtist}`
-              : undefined
-          );
-        } else {
-          setActiveTrack(null);
-          setErrorMessage(
-            'Could not find lyrics on LRCLIB for this video. Edit the title manually, paste .lrc lines, or switch to Live Audio.'
-          );
-        }
+        await fetchLyricsForYouTubeSong(meta.videoId, meta.title, targetLang);
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'Failed to load YouTube video.');
       } finally {
         setIsLoadingYouTube(false);
-        setIsSearchingLrc(false);
-        setLoadingLabel('');
       }
     },
     [
       prefs.targetLanguage,
       getActiveMediaElement,
       uploadedMedia,
-      notify,
-      applyLrclibMatch,
+      fetchLyricsForYouTubeSong,
     ]
+  );
+
+  // Called automatically when a YouTube playlist advances to another song inside the embed player
+  const handlePlaylistVideoChange = useCallback(
+    async (info: { videoId: string; title: string; author: string }) => {
+      // Abort any in-flight annotation for the previous song
+      annotationAbortRef.current?.abort();
+      setIsAnnotating(false);
+      setLoadingLabel('');
+      setErrorMessage(null);
+      setCurrentTimeMs(0);
+      setLrcResults([]);
+
+      const canonicalId = `yt:${info.videoId}`;
+      setCurrentVideoId(canonicalId);
+      setActiveYouTube((prev) =>
+        prev
+          ? {
+              ...prev,
+              videoId: info.videoId,
+              url: `https://www.youtube.com/watch?v=${info.videoId}`,
+              title: info.title || prev.title,
+              authorName: info.author || prev.authorName,
+            }
+          : prev
+      );
+      if (info.title) {
+        setTitleInput(info.title);
+        setArtistInput(info.author || '');
+      }
+
+      // 1. ALWAYS restore instantly if this song was saved previously (0 API calls!)
+      const cached = getCachedTrack(canonicalId, prefs.targetLanguage);
+      if (cached) {
+        setActiveTrack(cached);
+        setWasFromCache(true);
+        setCurrentParsedLines(
+          cached.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
+        );
+        setPrefs((prev) => {
+          const next = { ...prev, offsetMs: cached.offsetMs ?? 0 };
+          saveOverlayPreferences(next);
+          return next;
+        });
+        notify(`Restored saved lyrics for "${cached.title}" (0 API calls)`);
+        return;
+      }
+
+      // 2. Unsaved playlist song: clear previous song's lyrics cleanly
+      setActiveTrack(null);
+      setWasFromCache(false);
+      setCurrentParsedLines([]);
+      setPrefs((prev) => {
+        const next = { ...prev, offsetMs: 0 };
+        saveOverlayPreferences(next);
+        return next;
+      });
+
+      // 3. Only auto-fetch unsaved playlist songs if user enabled Auto-fetch
+      if (prefs.autoFetchNewSongs) {
+        await fetchLyricsForYouTubeSong(info.videoId, info.title, prefs.targetLanguage);
+      }
+    },
+    [prefs.targetLanguage, prefs.autoFetchNewSongs, notify, fetchLyricsForYouTubeSong]
   );
 
   // Auto-load the user's requested YouTube test video on initial mount
@@ -466,17 +588,25 @@ export default function App() {
     void handleLoadYouTubeUrl(INITIAL_TEST_YOUTUBE_URL);
   }, [handleLoadYouTubeUrl]);
 
-  const handleUpdatePrefs = useCallback((partial: Partial<OverlayPreferences>) => {
-    setPrefs((prev) => {
-      const next = {
-        ...prev,
-        ...partial,
-        position: partial.position ? { ...partial.position } : prev.position,
-      };
-      saveOverlayPreferences(next);
-      return next;
-    });
-  }, []);
+  const handleUpdatePrefs = useCallback(
+    (partial: Partial<OverlayPreferences>) => {
+      setPrefs((prev) => {
+        const next = {
+          ...prev,
+          ...partial,
+          position: partial.position ? { ...partial.position } : prev.position,
+        };
+        saveOverlayPreferences(next);
+        return next;
+      });
+      // Persist per-song timing sync offset whenever user adjusts -0.5s / +0.5s
+      if (typeof partial.offsetMs === 'number' && currentVideoId) {
+        updateCachedTrackOffset(currentVideoId, prefs.targetLanguage, partial.offsetMs);
+        setCachedTracks(listCachedTracks());
+      }
+    },
+    [currentVideoId, prefs.targetLanguage]
+  );
 
   const handleTargetLanguageChange = useCallback(
     (nextLang: string) => {
@@ -758,6 +888,37 @@ export default function App() {
     };
   }, [mode, activeTrack, liveSource, liveMeta, prefs.targetLanguage, liveLines]);
 
+  // Auto-save finalized Live Mode captures per song when listening to a YouTube/sample song
+  useEffect(() => {
+    if (mode !== 'live' || liveLines.length === 0 || !currentVideoId) return;
+    const liveTrackToSave: AnnotatedTrack = {
+      cacheKey: buildCacheKey(currentVideoId, prefs.targetLanguage),
+      videoId: currentVideoId,
+      title: activeYouTube?.title || activeSample?.title || titleInput || 'Live Captured Track',
+      artist: activeYouTube?.authorName || activeSample?.artist || artistInput || 'Live Capture',
+      source: 'live',
+      detectedLanguage: liveMeta.detectedLanguage,
+      pronunciationSystem: liveMeta.pronunciationSystem,
+      targetLanguage: prefs.targetLanguage,
+      offsetMs: prefs.offsetMs,
+      lines: liveLines,
+      cachedAt: Date.now(),
+    };
+    saveCachedTrack(liveTrackToSave);
+    setCachedTracks(listCachedTracks());
+  }, [
+    mode,
+    liveLines,
+    currentVideoId,
+    prefs.targetLanguage,
+    prefs.offsetMs,
+    activeYouTube,
+    activeSample,
+    titleInput,
+    artistInput,
+    liveMeta,
+  ]);
+
   const overlayState = useMemo(
     () => ({
       mode,
@@ -769,6 +930,15 @@ export default function App() {
       isLoading: mode === 'lrc' && (isAnnotating || isSearchingLrc || isLoadingYouTube),
       loadingLabel: loadingLabel || (isSearchingLrc ? 'Searching LRCLIB...' : undefined),
       error: mode === 'live' ? liveState.error : errorMessage,
+      isSavedFromCache: mode === 'lrc' && wasFromCache,
+      emptyPrompt:
+        mode === 'lrc' && activeYouTube && !activeTrack
+          ? `No saved lyrics yet for "${activeYouTube.title || activeYouTube.videoId}".`
+          : undefined,
+      emptyActionLabel:
+        mode === 'lrc' && activeYouTube && !activeTrack
+          ? 'Load & Save Lyrics for This Song'
+          : undefined,
       prefs,
     }),
     [
@@ -780,6 +950,9 @@ export default function App() {
       liveState.status,
       liveState.error,
       errorMessage,
+      wasFromCache,
+      activeYouTube,
+      activeTrack,
       isAnnotating,
       isSearchingLrc,
       isLoadingYouTube,
@@ -793,10 +966,29 @@ export default function App() {
       onUpdatePrefs: handleUpdatePrefs,
       onTargetLanguageChange: handleTargetLanguageChange,
       onSeekToMs: mode === 'lrc' ? handleSeekToMs : undefined,
+      onLoadCurrentSong:
+        mode === 'lrc' && activeYouTube
+          ? () =>
+              void fetchLyricsForYouTubeSong(
+                activeYouTube.videoId,
+                activeYouTube.title,
+                prefs.targetLanguage,
+                { forceFetch: true }
+              )
+          : undefined,
       onCopySuccess: notify,
       onClose: () => setOverlayVisible(false),
     }),
-    [handleUpdatePrefs, handleTargetLanguageChange, mode, handleSeekToMs, notify]
+    [
+      handleUpdatePrefs,
+      handleTargetLanguageChange,
+      mode,
+      handleSeekToMs,
+      activeYouTube,
+      fetchLyricsForYouTubeSong,
+      prefs.targetLanguage,
+      notify,
+    ]
   );
 
   return (
@@ -875,6 +1067,7 @@ export default function App() {
                 youtubeUrlInput={youtubeUrlInput}
                 onYoutubeUrlInputChange={setYoutubeUrlInput}
                 onLoadYouTubeUrl={(url) => void handleLoadYouTubeUrl(url)}
+                onYouTubeVideoChange={(info) => void handlePlaylistVideoChange(info)}
                 isLoadingYouTube={isLoadingYouTube}
                 uploadedMedia={uploadedMedia}
                 audioUrl={sampleAudioUrl}
@@ -922,6 +1115,10 @@ export default function App() {
                 onTargetLanguageChange={handleTargetLanguageChange}
                 modelPreference={prefs.modelPreference || 'auto'}
                 onModelPreferenceChange={handleModelPreferenceChange}
+                autoFetchNewSongs={Boolean(prefs.autoFetchNewSongs)}
+                onAutoFetchNewSongsChange={(enabled) =>
+                  handleUpdatePrefs({ autoFetchNewSongs: enabled })
+                }
                 isSearchingLrc={isSearchingLrc}
                 isAnnotating={isAnnotating}
                 lrcResults={lrcResults}

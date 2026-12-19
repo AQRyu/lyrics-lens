@@ -9,6 +9,7 @@ import {
 const apiKeyInput = document.getElementById('apiKeyInput') as HTMLInputElement;
 const saveKeyBtn = document.getElementById('saveKeyBtn') as HTMLButtonElement;
 const targetLangSelect = document.getElementById('targetLangSelect') as HTMLSelectElement;
+const autoFetchToggle = document.getElementById('autoFetchToggle') as HTMLInputElement;
 const songQueryInput = document.getElementById('songQueryInput') as HTMLInputElement;
 const fetchLrcBtn = document.getElementById('fetchLrcBtn') as HTMLButtonElement;
 const startLiveBtn = document.getElementById('startLiveBtn') as HTMLButtonElement;
@@ -38,6 +39,7 @@ async function initPopup(): Promise<void> {
     apiKeyInput.value = savedKey;
   }
   targetLangSelect.value = prefs.targetLanguage;
+  autoFetchToggle.checked = Boolean(prefs.autoFetchNewSongs);
 }
 
 saveKeyBtn.addEventListener('click', async () => {
@@ -55,8 +57,18 @@ targetLangSelect.addEventListener('change', async () => {
   setStatus(`Target language set to ${targetLangSelect.value}.`, 'ok');
 });
 
+autoFetchToggle.addEventListener('change', async () => {
+  await saveExtensionOverlayPrefs({ autoFetchNewSongs: autoFetchToggle.checked });
+  setStatus(
+    autoFetchToggle.checked
+      ? 'Auto-fetch enabled for new playlist songs.'
+      : 'Saved songs reload automatically; new songs wait for click.',
+    'ok',
+  );
+});
+
 fetchLrcBtn.addEventListener('click', async () => {
-  setStatus('Searching LRCLIB and annotating with gemini-4-hydrogen...');
+  setStatus('Loading saved lyrics or annotating & saving for this song...');
   const res = await chrome.runtime.sendMessage({
     type: 'LYRICLENS_TRIGGER_LRC_SEARCH',
     title: songQueryInput.value.trim(),

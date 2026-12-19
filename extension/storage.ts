@@ -45,6 +45,8 @@ export async function saveExtensionOverlayPrefs(
   return next;
 }
 
+const CACHE_INDEX_STORAGE_KEY = 'lyriclens_track_cache_index';
+
 export async function getCachedExtensionTrack(
   videoId: string,
   targetLanguage: string
@@ -55,5 +57,24 @@ export async function getCachedExtensionTrack(
 }
 
 export async function saveCachedExtensionTrack(track: AnnotatedTrack): Promise<void> {
-  await chrome.storage.local.set({ [track.cacheKey]: track });
+  const idxRes = await chrome.storage.local.get(CACHE_INDEX_STORAGE_KEY);
+  const existingIdx = Array.isArray(idxRes[CACHE_INDEX_STORAGE_KEY])
+    ? (idxRes[CACHE_INDEX_STORAGE_KEY] as string[])
+    : [];
+  const nextIdx = Array.from(new Set([track.cacheKey, ...existingIdx])).slice(0, 200);
+  await chrome.storage.local.set({
+    [track.cacheKey]: track,
+    [CACHE_INDEX_STORAGE_KEY]: nextIdx,
+  });
+}
+
+export async function updateCachedExtensionTrackOffset(
+  videoId: string,
+  targetLanguage: string,
+  offsetMs: number
+): Promise<void> {
+  if (!videoId) return;
+  const existing = await getCachedExtensionTrack(videoId, targetLanguage);
+  if (!existing) return;
+  await saveCachedExtensionTrack({ ...existing, offsetMs });
 }

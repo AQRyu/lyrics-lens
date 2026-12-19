@@ -143,6 +143,24 @@ export function extractYouTubeVideoId(input: string): string | null {
 }
 
 /**
+ * Extracts a YouTube playlist or radio mix ID (?list=...) from a YouTube URL, if present.
+ */
+export function extractYouTubePlaylistId(input: string): string | null {
+  try {
+    const url = new URL(input.trim());
+    if (url.hostname.includes('youtube.com') || url.hostname === 'youtu.be') {
+      const list = url.searchParams.get('list')?.trim();
+      if (list && /^[a-zA-Z0-9_-]{8,}$/.test(list)) {
+        return list;
+      }
+    }
+  } catch {
+    // Not a valid URL
+  }
+  return null;
+}
+
+/**
  * Converts plain un-timed lyrics into estimated evenly spaced timed lines across track duration
  * when LRCLIB only has plainLyrics (syncedLyrics: null).
  */

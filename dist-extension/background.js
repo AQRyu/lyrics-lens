@@ -1,5 +1,5 @@
 import { r as fetchLrclibInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-mqfnw9I3.js";
-import { t as getExtensionApiKey } from "./chunks/storage-B6Fc4R-V.js";
+import { t as getExtensionApiKey } from "./chunks/storage-CNOnb61m.js";
 // extension/background.ts
 var OFFSCREEN_DOCUMENT_PATH = "offscreen.html";
 var activeLiveTabId = null;
