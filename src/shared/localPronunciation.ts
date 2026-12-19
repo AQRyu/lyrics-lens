@@ -61,3 +61,36 @@ export function buildInstantPronunciationMap(lines: LrcLine[]): {
     byIndex: lines.map((line) => generateLocalPinyinLine(line.original)),
   };
 }
+
+/**
+ * Post-annotation safeguard: if the original line is Mandarin Chinese (contains Hanzi and no
+ * Kana/Hangul), always guarantee accurate tone-marked Pinyin even if the LLM omitted it,
+ * echoed Hanzi back, or returned non-Pinyin phonetics.
+ */
+export function ensureReliablePronunciation(
+  original: string,
+  modelPronunciation: string | undefined,
+  fallbackLocal?: string
+): string {
+  const localPinyin = fallbackLocal || generateLocalPinyinLine(original);
+  const candidate = (modelPronunciation ?? '').trim();
+
+  if (localPinyin) {
+    // If model returned blank, echoed Hanzi back, or lacked Latin/tone Pinyin, use exact local Pinyin
+    if (!candidate || HANZI_REGEX.test(candidate) || !/[a-zA-Z]/.test(candidate)) {
+      return localPinyin;
+    }
+    // If model returned Vietnamese-style diacritics (ơ/ư/đ/ă/ê/ô) instead of Pinyin, replace with true Pinyin
+    if (/[ơưđăêôƠƯĐĂÊÔ]/.test(candidate)) {
+      return localPinyin;
+    }
+    // If model forgot tone marks completely (plain ASCII without diacritics), prefer tone-marked local Pinyin
+    if (!/[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]/.test(candidate)) {
+      return localPinyin;
+    }
+    return candidate;
+  }
+
+  return candidate;
+}
+

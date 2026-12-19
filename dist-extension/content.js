@@ -178,9 +178,9 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
   position: var(--ll-position, fixed);
   top: 0;
   left: 0;
-  width: min(560px, calc(100% - 28px));
+  width: min(580px, calc(100% - 28px));
   z-index: 2147483640;
-  background: rgba(11, 13, 17, 0.84);
+  background: rgba(11, 13, 17, 0.86);
   backdrop-filter: blur(22px) saturate(140%);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -201,11 +201,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 10px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   cursor: grab;
-  background: rgba(18, 21, 28, 0.65);
+  background: rgba(18, 21, 28, 0.68);
 }
 
 .ll-header:active {
@@ -253,7 +253,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
 }
 
 .ll-meta-inline {
-  font-size: 12px;
+  font-size: 11.5px;
   color: #94A0B8;
   white-space: nowrap;
   overflow: hidden;
@@ -263,7 +263,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
 .ll-header-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -275,14 +275,14 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
   font-family: inherit;
   font-size: 11px;
   font-weight: 500;
-  height: 28px;
-  padding: 0 9px;
+  height: 27px;
+  padding: 0 8px;
   border-radius: 7px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   white-space: nowrap;
   transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
 }
@@ -291,6 +291,12 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
   background: rgba(255, 255, 255, 0.11);
   color: #FFFFFF;
   border-color: rgba(255, 255, 255, 0.2);
+}
+
+.ll-icon-btn[data-active="true"] {
+  background: rgba(245, 158, 11, 0.18);
+  color: #FBBF24;
+  border-color: rgba(245, 158, 11, 0.42);
 }
 
 .ll-icon-btn:focus-visible {
@@ -405,17 +411,171 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
   font-size: 11px;
   color: #FBBF24;
   padding: 0 5px;
-  min-width: 44px;
+  min-width: 46px;
   text-align: center;
   cursor: pointer;
   background: transparent;
   border: none;
 }
 
-.ll-body {
-  max-height: 270px;
+/* Inline Match Switcher Drawer */
+.ll-drawer {
+  background: rgba(16, 19, 27, 0.96);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ll-drawer-search {
+  display: flex;
+  gap: 6px;
+}
+
+.ll-drawer-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #0B0D11;
+  color: #F1F3F7;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.ll-drawer-input:focus {
+  border-color: rgba(245, 158, 11, 0.65);
+}
+
+.ll-btn-primary {
+  appearance: none;
+  border: none;
+  background: #F59E0B;
+  color: #0B0D11;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease;
+}
+
+.ll-btn-primary:hover {
+  background: #FBBF24;
+}
+
+.ll-btn-secondary {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #E2E8F0;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.ll-btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.ll-match-list {
+  max-height: 196px;
   overflow-y: auto;
-  padding: 16px 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ll-match-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.ll-match-list::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+.ll-match-item {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.ll-match-item:hover {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.ll-match-item[data-current="true"] {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.48);
+}
+
+.ll-match-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ll-match-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #F8FAFC;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ll-match-meta {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: #94A0B8;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ll-match-meta-synced {
+  color: #FBBF24;
+}
+
+.ll-match-preview {
+  font-size: 11.5px;
+  color: #94A0B8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ll-body {
+  max-height: 276px;
+  overflow-y: auto;
+  padding: 14px 16px 18px;
   scroll-behavior: smooth;
   position: relative;
 }
@@ -453,12 +613,12 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
 }
 
 .ll-line.ll-clickable:hover {
-  opacity: 0.82;
+  opacity: 0.86;
   background: rgba(255, 255, 255, 0.05);
 }
 
 .ll-line.ll-near {
-  opacity: 0.66;
+  opacity: 0.68;
 }
 
 .ll-line.ll-active {
@@ -473,6 +633,13 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+}
+
+.ll-line-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .ll-original {
@@ -500,7 +667,35 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
 }
 
 .ll-line.ll-active .ll-time-seek {
-  color: rgba(251, 191, 36, 0.85);
+  color: rgba(251, 191, 36, 0.88);
+}
+
+.ll-sync-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(11, 13, 17, 0.65);
+  color: #CBD5E1;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 150ms ease, background 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.ll-line:hover .ll-sync-btn,
+.ll-line:focus-within .ll-sync-btn,
+.ll-line.ll-active .ll-sync-btn {
+  opacity: 1;
+}
+
+.ll-sync-btn:hover {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #FBBF24;
 }
 
 .ll-pronunciation {
@@ -551,15 +746,35 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
 }
 
 .ll-empty, .ll-error {
-  padding: 24px 14px;
+  padding: 22px 14px;
   text-align: center;
   color: #94A0B8;
-  font-size: 13.5px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .ll-error {
   color: #FCA5A5;
+}
+
+.ll-empty-actions {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.ll-notice-banner {
+  font-size: 11.5px;
+  color: #FDE68A;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.24);
+  line-height: 1.45;
 }
 
 .ll-skeleton {
@@ -619,11 +834,16 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 6px 14px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
   font-size: 11px;
   color: #7D879C;
   background: rgba(11, 13, 17, 0.5);
+}
+
+.ll-footer-status {
+  color: #FBBF24;
 }
 
 .ll-hidden {
@@ -634,7 +854,13 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     constructor(mountTarget, callbacks, options) {
       this.lastActiveIndex = -2;
       this.lastLinesSignature = "";
+      this.lastDrawerSignature = "";
       this.exportMenuOpen = false;
+      this.matchDrawerOpen = false;
+      this.isSearchingManual = false;
+      this.manualCandidates = null;
+      this.syncFeedbackText = "";
+      this.syncFeedbackTimer = null;
       this.isDragging = false;
       this.dragOffset = { x: 0, y: 0 };
       this.callbacks = callbacks;
@@ -667,7 +893,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       const grip = document.createElement("div");
       grip.className = "ll-grip";
       grip.setAttribute("aria-hidden", "true");
-      grip.append(document.createElement("span"), document.createElement("span"), document.createElement("span"));
+      grip.append(
+        document.createElement("span"),
+        document.createElement("span"),
+        document.createElement("span")
+      );
       const titleWrap = document.createElement("div");
       titleWrap.className = "ll-title-wrap";
       const wordmark = document.createElement("span");
@@ -679,6 +909,25 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       brandGroup.append(grip, titleWrap);
       const headerActions = document.createElement("div");
       headerActions.className = "ll-header-actions";
+      this.matchesBtn = document.createElement("button");
+      this.matchesBtn.className = "ll-icon-btn";
+      this.matchesBtn.type = "button";
+      this.matchesBtn.textContent = "Matches";
+      this.matchesBtn.title = "Switch LRCLIB version or search manually";
+      this.matchesBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleMatchDrawer(!this.matchDrawerOpen);
+      });
+      this.refreshBtn = document.createElement("button");
+      this.refreshBtn.className = "ll-icon-btn";
+      this.refreshBtn.type = "button";
+      this.refreshBtn.textContent = "Refresh";
+      this.refreshBtn.title = "Re-fetch native lyrics for this song (bypass cache)";
+      this.refreshBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.manualCandidates = null;
+        this.callbacks.onRefreshSong?.();
+      });
       this.copyBtn = document.createElement("button");
       this.copyBtn.className = "ll-icon-btn";
       this.copyBtn.type = "button";
@@ -696,7 +945,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         e.stopPropagation();
         this.callbacks.onUpdatePrefs({ collapsed: !this.state.prefs.collapsed });
       });
-      headerActions.append(this.copyBtn, this.collapseBtn);
+      headerActions.append(this.matchesBtn, this.refreshBtn, this.copyBtn, this.collapseBtn);
       if (callbacks.onClose) {
         const closeBtn = document.createElement("button");
         closeBtn.className = "ll-icon-btn";
@@ -771,9 +1020,10 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       this.offsetValBtn = document.createElement("button");
       this.offsetValBtn.type = "button";
       this.offsetValBtn.className = "ll-offset-val";
-      this.offsetValBtn.title = "Click to reset timing offset";
+      this.offsetValBtn.title = "Click to reset timing offset to 0.0s";
       this.offsetValBtn.addEventListener("click", () => {
         this.callbacks.onUpdatePrefs({ offsetMs: 0 });
+        this.showSyncFeedback("Timing offset reset to 0.0s");
       });
       const plusBtn = document.createElement("button");
       plusBtn.type = "button";
@@ -786,6 +1036,36 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       this.offsetGroupEl.append(minusBtn, this.offsetValBtn, plusBtn);
       rightControls.append(this.langSelect, this.offsetGroupEl);
       this.toolbarEl.append(toggleGroup, rightControls);
+      this.drawerEl = document.createElement("div");
+      this.drawerEl.className = "ll-drawer ll-hidden";
+      const searchRow = document.createElement("form");
+      searchRow.className = "ll-drawer-search";
+      searchRow.addEventListener("submit", (e) => {
+        e.preventDefault();
+        void this.runManualDrawerSearch();
+      });
+      this.drawerInputEl = document.createElement("input");
+      this.drawerInputEl.type = "text";
+      this.drawerInputEl.className = "ll-drawer-input";
+      this.drawerInputEl.placeholder = "Search original song title or artist on LRCLIB...";
+      this.drawerInputEl.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+      });
+      const searchBtn = document.createElement("button");
+      searchBtn.type = "submit";
+      searchBtn.className = "ll-btn-primary";
+      searchBtn.textContent = "Search";
+      const closeDrawerBtn = document.createElement("button");
+      closeDrawerBtn.type = "button";
+      closeDrawerBtn.className = "ll-btn-secondary";
+      closeDrawerBtn.textContent = "Close";
+      closeDrawerBtn.addEventListener("click", () => {
+        this.toggleMatchDrawer(false);
+      });
+      searchRow.append(this.drawerInputEl, searchBtn, closeDrawerBtn);
+      this.drawerListEl = document.createElement("div");
+      this.drawerListEl.className = "ll-match-list";
+      this.drawerEl.append(searchRow, this.drawerListEl);
       this.bodyEl = document.createElement("div");
       this.bodyEl.className = "ll-body";
       this.collapsedEl = document.createElement("div");
@@ -796,6 +1076,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         this.headerEl,
         this.exportMenuEl,
         this.toolbarEl,
+        this.drawerEl,
         this.bodyEl,
         this.collapsedEl,
         this.footerEl
@@ -807,6 +1088,128 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
           this.exportMenuEl.classList.add("ll-hidden");
         }
       });
+    }
+    toggleMatchDrawer(open) {
+      this.matchDrawerOpen = open;
+      this.matchesBtn.dataset.active = String(open);
+      this.drawerEl.classList.toggle("ll-hidden", !open);
+      if (open) {
+        if (!this.drawerInputEl.value && this.state.searchQueryHint) {
+          this.drawerInputEl.value = this.state.searchQueryHint;
+        }
+        this.lastDrawerSignature = "";
+        this.renderMatchDrawer();
+        window.setTimeout(() => this.drawerInputEl.focus(), 20);
+      }
+    }
+    async runManualDrawerSearch() {
+      const q = this.drawerInputEl.value.trim();
+      if (!q || !this.callbacks.onManualSearchLrclib) return;
+      this.isSearchingManual = true;
+      this.lastDrawerSignature = "";
+      this.renderMatchDrawer();
+      try {
+        const results = await this.callbacks.onManualSearchLrclib(q);
+        this.manualCandidates = results;
+      } catch {
+        this.manualCandidates = [];
+      } finally {
+        this.isSearchingManual = false;
+        this.lastDrawerSignature = "";
+        this.renderMatchDrawer();
+      }
+    }
+    renderMatchDrawer() {
+      if (!this.matchDrawerOpen) return;
+      const list = this.manualCandidates ?? this.state.candidates ?? [];
+      const currentId = this.state.track?.lrclibId;
+      const sig = `${this.isSearchingManual}:${currentId ?? ""}:${list.map((c) => c.id).join(",")}`;
+      if (sig === this.lastDrawerSignature) return;
+      this.lastDrawerSignature = sig;
+      this.drawerListEl.textContent = "";
+      if (this.isSearchingManual) {
+        const msg = document.createElement("div");
+        msg.className = "ll-match-preview";
+        msg.style.padding = "8px 4px";
+        msg.style.color = "#FBBF24";
+        msg.textContent = "Searching LRCLIB for matching versions...";
+        this.drawerListEl.appendChild(msg);
+        return;
+      }
+      if (list.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "ll-match-preview";
+        empty.style.padding = "8px 4px";
+        empty.textContent = "Type the original song title (e.g. Chinese / Japanese / Korean title) and press Search.";
+        this.drawerListEl.appendChild(empty);
+        return;
+      }
+      for (const cand of list) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ll-match-item";
+        if (currentId && cand.id === currentId) {
+          btn.dataset.current = "true";
+        }
+        const top = document.createElement("div");
+        top.className = "ll-match-top";
+        const title = document.createElement("span");
+        title.className = "ll-match-title";
+        title.textContent = cand.artistName ? `${cand.trackName} \u2014 ${cand.artistName}` : cand.trackName;
+        const meta = document.createElement("span");
+        meta.className = "ll-match-meta";
+        const metaChunks = [];
+        if (cand.duration && cand.duration > 0) {
+          metaChunks.push(formatTimestamp(cand.duration * 1e3));
+        }
+        if (typeof cand.durationDeltaSec === "number") {
+          metaChunks.push(`\u0394${cand.durationDeltaSec}s`);
+        }
+        const isSynced = cand.isSynced ?? Boolean(cand.syncedLyrics);
+        if (isSynced) {
+          meta.classList.add("ll-match-meta-synced");
+        }
+        metaChunks.push(isSynced ? "Synced" : "Plain");
+        meta.textContent = metaChunks.join(" \xB7 ");
+        top.append(title, meta);
+        btn.appendChild(top);
+        if (cand.previewLine) {
+          const preview = document.createElement("div");
+          preview.className = "ll-match-preview";
+          preview.textContent = cand.previewLine;
+          btn.appendChild(preview);
+        }
+        btn.addEventListener("click", () => {
+          this.toggleMatchDrawer(false);
+          this.callbacks.onSelectCandidate?.(cand);
+        });
+        this.drawerListEl.appendChild(btn);
+      }
+    }
+    showSyncFeedback(text) {
+      this.syncFeedbackText = text;
+      if (this.syncFeedbackTimer) window.clearTimeout(this.syncFeedbackTimer);
+      this.syncFeedbackTimer = window.setTimeout(() => {
+        this.syncFeedbackText = "";
+        this.renderFooter();
+      }, 3200);
+      this.renderFooter();
+    }
+    renderFooter() {
+      const { mode, currentTimeMs, lines } = this.state;
+      this.footerEl.textContent = "";
+      const leftHint = document.createElement("span");
+      if (this.syncFeedbackText) {
+        leftHint.className = "ll-footer-status";
+        leftHint.textContent = this.syncFeedbackText;
+      } else {
+        leftHint.textContent = mode === "lrc" ? "Click line to seek \xB7 Hover row for Sync here \xB7 Drag header" : "Real-time 16 kHz PCM transcription \xB7 Drag header to move";
+      }
+      const rightHint = document.createElement("span");
+      rightHint.style.fontFamily = '"JetBrains Mono", ui-monospace, monospace';
+      rightHint.style.fontVariantNumeric = "tabular-nums";
+      rightHint.textContent = mode === "lrc" ? `${formatTimestamp(currentTimeMs)} \xB7 ${lines.length} lines` : `${lines.length} lines captured`;
+      this.footerEl.append(leftHint, rightHint);
     }
     makeToggleBtn(label, onClick) {
       const btn = document.createElement("button");
@@ -874,8 +1277,25 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       this.callbacks.onCopySuccess?.(`Downloaded ${slug || "lyriclens"}.${format}`);
     }
     update(nextState) {
+      const prevVideoId = this.state.track?.videoId;
       this.state = nextState;
-      const { prefs, mode, track, lines, currentTimeMs, interimText, liveStatus, isLoading, loadingLabel, error } = nextState;
+      const {
+        prefs,
+        mode,
+        track,
+        lines,
+        currentTimeMs,
+        interimText,
+        liveStatus,
+        isLoading,
+        loadingLabel,
+        error,
+        candidates
+      } = nextState;
+      if (track?.videoId && prevVideoId && track.videoId !== prevVideoId) {
+        this.manualCandidates = null;
+        this.drawerInputEl.value = nextState.searchQueryHint || "";
+      }
       if (!this.isDragging) {
         this.containerEl.style.transform = `translate3d(${prefs.position.x}px, ${prefs.position.y}px, 0)`;
       }
@@ -890,9 +1310,16 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         if (nextState.isSavedFromCache) metaParts.push("Saved");
       }
       this.metaEl.textContent = metaParts.join(" \xB7 ");
+      const showMatchTools = mode === "lrc" && Boolean(this.callbacks.onSelectCandidate || this.callbacks.onManualSearchLrclib);
+      this.matchesBtn.classList.toggle("ll-hidden", !showMatchTools);
+      const candCount = (this.manualCandidates ?? candidates ?? []).length;
+      this.matchesBtn.textContent = candCount > 0 ? `Matches (${candCount})` : "Matches";
+      this.matchesBtn.dataset.active = String(this.matchDrawerOpen);
+      this.refreshBtn.classList.toggle("ll-hidden", mode !== "lrc" || !this.callbacks.onRefreshSong);
       this.containerEl.classList.toggle("ll-collapsed", prefs.collapsed);
       this.collapseBtn.textContent = prefs.collapsed ? "Expand" : "Collapse";
       this.toolbarEl.classList.toggle("ll-hidden", prefs.collapsed);
+      this.drawerEl.classList.toggle("ll-hidden", prefs.collapsed || !this.matchDrawerOpen);
       this.bodyEl.classList.toggle("ll-hidden", prefs.collapsed);
       this.footerEl.classList.toggle("ll-hidden", prefs.collapsed);
       this.collapsedEl.classList.toggle("ll-hidden", !prefs.collapsed);
@@ -910,14 +1337,10 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         this.renderCollapsedPreview(lines, activeIndex, interimText);
         return;
       }
-      this.footerEl.textContent = "";
-      const leftHint = document.createElement("span");
-      leftHint.textContent = mode === "lrc" ? "Click any line to seek \xB7 Drag header to move" : "Real-time 16 kHz PCM transcription \xB7 Drag header to move";
-      const rightHint = document.createElement("span");
-      rightHint.style.fontFamily = '"JetBrains Mono", ui-monospace, monospace';
-      rightHint.style.fontVariantNumeric = "tabular-nums";
-      rightHint.textContent = mode === "lrc" ? `${formatTimestamp(currentTimeMs)} \xB7 ${lines.length} lines` : `${lines.length} lines captured`;
-      this.footerEl.append(leftHint, rightHint);
+      if (this.matchDrawerOpen) {
+        this.renderMatchDrawer();
+      }
+      this.renderFooter();
       if (isLoading && lines.length === 0) {
         this.lastLinesSignature = `loading:${loadingLabel ?? ""}`;
         this.bodyEl.textContent = "";
@@ -937,13 +1360,43 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         this.bodyEl.appendChild(skel);
         return;
       }
-      if (error && lines.length === 0) {
-        this.lastLinesSignature = `error:${error}`;
+      if ((error || nextState.noNativeMatchReason) && lines.length === 0) {
+        const reasonText = nextState.noNativeMatchReason || error || "";
+        const errSig = `error:${reasonText}:${Boolean(this.callbacks.onStartLiveMode)}:${candCount}`;
+        if (this.lastLinesSignature === errSig) return;
+        this.lastLinesSignature = errSig;
         this.bodyEl.textContent = "";
-        const errBox = document.createElement("div");
-        errBox.className = "ll-error";
-        errBox.textContent = error;
-        this.bodyEl.appendChild(errBox);
+        const box = document.createElement("div");
+        box.className = nextState.noNativeMatchReason ? "ll-empty" : "ll-error";
+        const msg = document.createElement("div");
+        msg.textContent = reasonText;
+        box.appendChild(msg);
+        const actions = document.createElement("div");
+        actions.className = "ll-empty-actions";
+        if (this.callbacks.onStartLiveMode) {
+          const liveBtn = document.createElement("button");
+          liveBtn.type = "button";
+          liveBtn.className = "ll-btn-primary";
+          liveBtn.textContent = "Start Live Listening";
+          liveBtn.addEventListener("click", () => {
+            this.callbacks.onStartLiveMode?.();
+          });
+          actions.appendChild(liveBtn);
+        }
+        if (this.callbacks.onManualSearchLrclib || this.callbacks.onSelectCandidate) {
+          const searchBtn = document.createElement("button");
+          searchBtn.type = "button";
+          searchBtn.className = "ll-btn-secondary";
+          searchBtn.textContent = candCount > 0 ? `Browse Matches (${candCount})` : "Search LRCLIB Manually";
+          searchBtn.addEventListener("click", () => {
+            this.toggleMatchDrawer(true);
+          });
+          actions.appendChild(searchBtn);
+        }
+        if (actions.childElementCount > 0) {
+          box.appendChild(actions);
+        }
+        this.bodyEl.appendChild(box);
         return;
       }
       if (lines.length === 0 && !interimText) {
@@ -956,30 +1409,37 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         const msg = document.createElement("div");
         msg.textContent = nextState.emptyPrompt || (mode === "live" ? "Listening for vocals \u2014 spoken or sung lyrics will appear here in real time." : "Select a sample track or search LRCLIB to load synced multilingual lyrics.");
         empty.appendChild(msg);
+        const actions = document.createElement("div");
+        actions.className = "ll-empty-actions";
         if (nextState.emptyActionLabel && this.callbacks.onLoadCurrentSong) {
           const btn = document.createElement("button");
           btn.type = "button";
+          btn.className = "ll-btn-primary";
           btn.textContent = nextState.emptyActionLabel;
-          btn.style.marginTop = "12px";
-          btn.style.padding = "7px 14px";
-          btn.style.borderRadius = "8px";
-          btn.style.border = "none";
-          btn.style.background = "#F59E0B";
-          btn.style.color = "#0B0D11";
-          btn.style.fontFamily = "inherit";
-          btn.style.fontSize = "12px";
-          btn.style.fontWeight = "600";
-          btn.style.cursor = "pointer";
           btn.addEventListener("click", () => {
             this.callbacks.onLoadCurrentSong?.();
           });
-          empty.appendChild(btn);
+          actions.appendChild(btn);
+        }
+        if (mode === "lrc" && this.callbacks.onManualSearchLrclib) {
+          const manualBtn = document.createElement("button");
+          manualBtn.type = "button";
+          manualBtn.className = "ll-btn-secondary";
+          manualBtn.textContent = "Search Manually";
+          manualBtn.addEventListener("click", () => {
+            this.toggleMatchDrawer(true);
+          });
+          actions.appendChild(manualBtn);
+        }
+        if (actions.childElementCount > 0) {
+          empty.appendChild(actions);
         }
         this.bodyEl.appendChild(empty);
         return;
       }
       const signature = [
         mode,
+        track?.isTimingEstimated ? "est" : "synced",
         isLoading ? `busy:${loadingLabel ?? ""}` : "idle",
         error ? `err:${error}` : "ok",
         prefs.showOriginal,
@@ -1047,17 +1507,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       }
     }
     renderAllLines(lines, activeIndex, interimText, busyLabel, errorBanner) {
-      const { prefs, mode } = this.state;
+      const { prefs, mode, track } = this.state;
       this.bodyEl.textContent = "";
       if (busyLabel) {
         const banner = document.createElement("div");
-        banner.style.fontSize = "12px";
-        banner.style.color = "#FBBF24";
-        banner.style.padding = "7px 10px";
-        banner.style.marginBottom = "10px";
-        banner.style.borderRadius = "8px";
-        banner.style.background = "rgba(245, 158, 11, 0.1)";
-        banner.style.border = "1px solid rgba(245, 158, 11, 0.25)";
+        banner.className = "ll-notice-banner";
         banner.textContent = busyLabel;
         this.bodyEl.appendChild(banner);
       } else if (errorBanner) {
@@ -1072,6 +1526,30 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         banner.style.lineHeight = "1.45";
         banner.textContent = errorBanner;
         this.bodyEl.appendChild(banner);
+      } else if (mode === "lrc" && track?.isTimingEstimated) {
+        const est = document.createElement("div");
+        est.className = "ll-notice-banner";
+        est.style.display = "flex";
+        est.style.alignItems = "center";
+        est.style.justifyContent = "space-between";
+        est.style.gap = "10px";
+        const estText = document.createElement("span");
+        estText.textContent = 'Plain native lyrics (no timestamps on LRCLIB) \xB7 Hover any line and click "Sync here", or use Live Listening.';
+        est.appendChild(estText);
+        if (this.callbacks.onStartLiveMode) {
+          const liveBtn = document.createElement("button");
+          liveBtn.type = "button";
+          liveBtn.className = "ll-btn-primary";
+          liveBtn.style.height = "26px";
+          liveBtn.style.fontSize = "11px";
+          liveBtn.style.padding = "0 9px";
+          liveBtn.textContent = "Live Listen";
+          liveBtn.addEventListener("click", () => {
+            this.callbacks.onStartLiveMode?.();
+          });
+          est.appendChild(liveBtn);
+        }
+        this.bodyEl.appendChild(est);
       }
       lines.forEach((line, idx) => {
         const row = document.createElement("div");
@@ -1079,9 +1557,10 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         row.dataset.index = String(idx);
         if (mode === "lrc" && this.callbacks.onSeekToMs) {
           row.classList.add("ll-clickable");
-          row.title = `Seek to ${formatTimestamp(line.startTimeMs)}`;
+          row.title = `Click to seek video to this line`;
           row.addEventListener("click", () => {
-            this.callbacks.onSeekToMs?.(line.startTimeMs);
+            const targetPlayerMs = Math.max(0, line.startTimeMs - this.state.prefs.offsetMs);
+            this.callbacks.onSeekToMs?.(targetPlayerMs);
           });
         }
         if (idx === activeIndex) {
@@ -1101,10 +1580,31 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
           orig.textContent = line.original;
           head.appendChild(orig);
         }
+        const rightCluster = document.createElement("div");
+        rightCluster.className = "ll-line-right";
+        if (mode === "lrc") {
+          const syncBtn = document.createElement("button");
+          syncBtn.type = "button";
+          syncBtn.className = "ll-sync-btn";
+          syncBtn.textContent = "Sync here";
+          syncBtn.title = "Lock this lyric line to the exact current playback time";
+          syncBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const lockedOffsetMs = Math.round(line.startTimeMs - this.state.currentTimeMs);
+            this.callbacks.onUpdatePrefs({ offsetMs: lockedOffsetMs });
+            const sec = lockedOffsetMs / 1e3;
+            const formatted = `${sec > 0 ? "+" : ""}${sec.toFixed(1)}s`;
+            this.showSyncFeedback(
+              `Synced to ${formatTimestamp(this.state.currentTimeMs)} \xB7 offset ${formatted} saved`
+            );
+          });
+          rightCluster.appendChild(syncBtn);
+        }
         const ts = document.createElement("span");
         ts.className = "ll-time-seek";
         ts.textContent = formatTimestamp(line.startTimeMs);
-        head.appendChild(ts);
+        rightCluster.appendChild(ts);
+        head.appendChild(rightCluster);
         row.appendChild(head);
         if (prefs.showPronunciation && line.pronunciation) {
           const pron = document.createElement("div");
@@ -1146,7 +1646,9 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         return;
       }
       if (activeIndex < 0) return;
-      const activeEl = this.bodyEl.querySelector(`.ll-line[data-index="${activeIndex}"]`);
+      const activeEl = this.bodyEl.querySelector(
+        `.ll-line[data-index="${activeIndex}"]`
+      );
       if (!activeEl) return;
       const targetTop = activeEl.offsetTop - this.bodyEl.clientHeight * 0.36;
       this.bodyEl.scrollTo({
@@ -1158,6 +1660,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       this.hostEl.style.display = visible ? "block" : "none";
     }
     destroy() {
+      if (this.syncFeedbackTimer) window.clearTimeout(this.syncFeedbackTimer);
       this.hostEl.remove();
     }
   };
@@ -25648,6 +26151,49 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       byIndex: lines.map((line) => generateLocalPinyinLine(line.original))
     };
   }
+  function ensureReliablePronunciation(original, modelPronunciation, fallbackLocal) {
+    const localPinyin = fallbackLocal || generateLocalPinyinLine(original);
+    const candidate = (modelPronunciation ?? "").trim();
+    if (localPinyin) {
+      if (!candidate || HANZI_REGEX.test(candidate) || !/[a-zA-Z]/.test(candidate)) {
+        return localPinyin;
+      }
+      if (/[ơưđăêôƠƯĐĂÊÔ]/.test(candidate)) {
+        return localPinyin;
+      }
+      if (!/[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]/.test(candidate)) {
+        return localPinyin;
+      }
+      return candidate;
+    }
+    return candidate;
+  }
+
+  // src/shared/lrcMatcher.ts
+  var NATIVE_ASIAN_SCRIPT_REGEX = /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/;
+  var SUBTITLED_UPLOAD_REGEX = /\b(vietsub|engsub|thaisub|indosub|sub\s*viet|pinyin|romaji|romanized|romanization|nhạc\s*trung|nhạc\s*hoa|nhạc\s*nhật|nhạc\s*hàn|c-?pop|j-?pop|k-?pop|douyin|tiktok\s*china|ost\s*vietsub)\b/i;
+  function hasNativeAsianScript(text) {
+    return NATIVE_ASIAN_SCRIPT_REGEX.test(text);
+  }
+  function countNativeScriptChars(text) {
+    const matches = text.match(/[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/g);
+    return matches ? matches.length : 0;
+  }
+  function isSubtitledForeignUpload(rawTitle, descriptionText = "") {
+    if (SUBTITLED_UPLOAD_REGEX.test(rawTitle)) return true;
+    if (hasNativeAsianScript(rawTitle)) return true;
+    if (descriptionText && hasNativeAsianScript(descriptionText)) return true;
+    return false;
+  }
+  function isStaleNonNativeCachedTrack(track, rawTitle, descriptionText = "") {
+    if (track.source !== "lrc") return false;
+    if (!isSubtitledForeignUpload(rawTitle, descriptionText)) return false;
+    const combinedOriginal = track.lines.map((l) => l.original).join("");
+    if (countNativeScriptChars(combinedOriginal) >= 6) {
+      return false;
+    }
+    return true;
+  }
 
   // extension/storage.ts
   var PREFS_STORAGE_KEY = "lyriclens_overlay_prefs";
@@ -25716,10 +26262,44 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         return ytHeading.textContent.trim();
       }
       return document.title.replace(/\s*-\s*YouTube$/i, "").trim();
+    }, extractPageDescriptionText = function() {
+      const parts = [];
+      const selectors = [
+        "#description-inline-expander",
+        "ytd-text-inline-expander#description-inline-expander",
+        "#snippet-text",
+        "#attributed-snippet-text",
+        "ytd-watch-metadata #description",
+        "#meta-contents #description"
+      ];
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        const txt = el?.innerText?.trim() || el?.textContent?.trim();
+        if (txt) {
+          parts.push(txt.slice(0, 800));
+          break;
+        }
+      }
+      const metaDesc = document.querySelector('meta[name="description"]')?.content?.trim();
+      if (metaDesc) parts.push(metaDesc);
+      return parts.join("\n").trim();
     }, findPrimaryVideoElement = function() {
       const videos = Array.from(document.querySelectorAll("video"));
       if (videos.length === 0) return null;
       return videos.find((v) => !v.paused && v.readyState >= 2) || videos.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0] || null;
+    }, getActiveVideoDurationSec = function() {
+      if (activeVideoEl && Number.isFinite(activeVideoEl.duration) && activeVideoEl.duration > 5) {
+        return Math.round(activeVideoEl.duration);
+      }
+      const durLabel = document.querySelector(".ytp-time-duration")?.textContent?.trim();
+      if (durLabel) {
+        const nums = durLabel.split(":").map((n) => parseInt(n, 10));
+        if (nums.every((n) => Number.isFinite(n))) {
+          if (nums.length === 2) return nums[0] * 60 + nums[1];
+          if (nums.length === 3) return nums[0] * 3600 + nums[1] * 60 + nums[2];
+        }
+      }
+      return void 0;
     }, renderOverlay = function() {
       if (!overlay) return;
       const currentTimeMs = activeVideoEl ? activeVideoEl.currentTime * 1e3 : 0;
@@ -25736,8 +26316,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         loadingLabel,
         error: errorMsg,
         isSavedFromCache: mode === "lrc" && wasFromCache,
-        emptyPrompt: mode === "lrc" && !activeTrack && pageTitle ? `No saved lyrics yet for "${pageTitle}".` : void 0,
-        emptyActionLabel: mode === "lrc" && !activeTrack ? "Load & Save Lyrics for This Song" : void 0,
+        candidates,
+        searchQueryHint: activeTrack?.title || cleanVideoTitle(pageTitle).title || pageTitle,
+        noNativeMatchReason: mode === "lrc" ? noNativeMatchReason : void 0,
+        emptyPrompt: mode === "lrc" && !activeTrack && !noNativeMatchReason && pageTitle ? `No saved lyrics yet for "${pageTitle}".` : void 0,
+        emptyActionLabel: mode === "lrc" && !activeTrack && !noNativeMatchReason ? "Load & Save Lyrics for This Song" : void 0,
         prefs
       });
     }, startPlaybackSyncLoop = function() {
@@ -25762,6 +26345,8 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     let prefs = { ...DEFAULT_OVERLAY_PREFS };
     let activeTrack = null;
     let wasFromCache = false;
+    let candidates = [];
+    let noNativeMatchReason;
     let liveLines = [];
     let interimText = "";
     let liveStatus = "idle";
@@ -25773,123 +26358,160 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     let activeVideoEl = null;
     let rafId = 0;
     let pipelineSeq = 0;
+    async function annotateAndApplyLrclibMatch(match, videoId, mySeq, options) {
+      const isTimingEstimated = !match.syncedLyrics;
+      const videoDuration = getActiveVideoDurationSec();
+      const parsedLines = match.syncedLyrics ? parseLrc(match.syncedLyrics) : parsePlainLyricsToTimedLines(match.plainLyrics || "", match.duration || videoDuration || 180);
+      if (parsedLines.length === 0) {
+        throw new Error("Selected LRCLIB match contains no lyric lines.");
+      }
+      currentRawLinesCount = parsedLines.length;
+      noNativeMatchReason = void 0;
+      errorMsg = null;
+      if (options?.resetOffset) {
+        prefs = { ...prefs, offsetMs: 0 };
+        void saveExtensionOverlayPrefs({ offsetMs: 0 });
+      }
+      const instantPron = buildInstantPronunciationMap(parsedLines);
+      const chineseTrack = isChineseLyrics(parsedLines);
+      activeTrack = {
+        cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
+        videoId,
+        title: match.trackName,
+        artist: match.artistName,
+        source: "lrc",
+        detectedLanguage: instantPron.detectedLanguage,
+        pronunciationSystem: instantPron.pronunciationSystem,
+        targetLanguage: prefs.targetLanguage,
+        offsetMs: prefs.offsetMs,
+        lrclibId: match.id,
+        durationSec: match.duration,
+        isTimingEstimated,
+        cachedAt: Date.now(),
+        lines: parsedLines.map((l, i) => ({
+          id: `${videoId}-raw-${match.id}-${i}`,
+          startTimeMs: l.startTimeMs,
+          original: l.original,
+          pronunciation: instantPron.byIndex[i] ?? "",
+          translation: "",
+          isFinal: true
+        }))
+      };
+      isLoading = true;
+      wasFromCache = false;
+      loadingLabel = `Translating ${parsedLines.length} lines into ${prefs.targetLanguage}...`;
+      renderOverlay();
+      const batchRes = await chrome.runtime.sendMessage({
+        type: "LYRICLENS_ANNOTATE_BATCH",
+        lines: parsedLines,
+        targetLanguage: prefs.targetLanguage,
+        trackTitle: match.trackName,
+        artist: match.artistName
+      });
+      if (mySeq !== pipelineSeq) return;
+      if (!batchRes?.ok || !batchRes.data) {
+        throw new Error(batchRes?.error || "Gemini batch annotation failed.");
+      }
+      const track = {
+        cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
+        videoId,
+        title: match.trackName,
+        artist: match.artistName,
+        source: "lrc",
+        detectedLanguage: chineseTrack ? "Mandarin Chinese" : batchRes.data.detectedLanguage || instantPron.detectedLanguage,
+        pronunciationSystem: chineseTrack ? "Tone-marked Pinyin" : batchRes.data.pronunciationSystem || instantPron.pronunciationSystem,
+        targetLanguage: prefs.targetLanguage,
+        usedModel: batchRes.data.usedModel,
+        offsetMs: prefs.offsetMs,
+        lrclibId: match.id,
+        durationSec: match.duration,
+        isTimingEstimated,
+        cachedAt: Date.now(),
+        lines: batchRes.data.lines.map(
+          (l, i) => ({
+            id: `${videoId}-${match.id}-${i}-${l.startTimeMs}`,
+            startTimeMs: l.startTimeMs,
+            original: l.original,
+            pronunciation: ensureReliablePronunciation(
+              l.original,
+              l.pronunciation,
+              instantPron.byIndex[i]
+            ),
+            translation: l.translation,
+            isFinal: true
+          })
+        )
+      };
+      await saveCachedExtensionTrack(track);
+      activeTrack = track;
+      wasFromCache = false;
+      isLoading = false;
+      loadingLabel = "";
+      renderOverlay();
+    }
     async function restoreSavedSongIfPresent(videoId) {
       const cached = await getCachedExtensionTrack(videoId, prefs.targetLanguage);
-      if (!cached) return false;
+      if (!cached) return "miss";
+      const pageTitle = extractPageVideoTitle();
+      const descText = extractPageDescriptionText();
+      if (isStaleNonNativeCachedTrack(cached, pageTitle, descText)) {
+        return "stale";
+      }
       activeTrack = cached;
       wasFromCache = true;
+      noNativeMatchReason = void 0;
       currentRawLinesCount = cached.lines.length;
       isLoading = false;
       loadingLabel = "";
       errorMsg = null;
       prefs = { ...prefs, offsetMs: cached.offsetMs ?? 0 };
       renderOverlay();
-      return true;
+      return "restored";
     }
     async function runModeAPipeline(manualTitle, manualArtist, options) {
       const mySeq = ++pipelineSeq;
       mode = "lrc";
       errorMsg = null;
+      noNativeMatchReason = void 0;
       const videoId = getCanonicalVideoId();
       currentCanonicalVideoId = videoId;
       const rawTitle = manualTitle || extractPageVideoTitle();
+      const descriptionText = manualTitle ? "" : extractPageDescriptionText();
       const parsedTitle = cleanVideoTitle(rawTitle);
       const trackName = parsedTitle.title || rawTitle;
       const artistName = manualArtist || parsedTitle.artist;
       if (!manualTitle && !options?.forceFetch) {
-        const restored = await restoreSavedSongIfPresent(videoId);
-        if (restored || mySeq !== pipelineSeq) return;
+        const status = await restoreSavedSongIfPresent(videoId);
+        if (status === "restored" || mySeq !== pipelineSeq) return;
       }
       wasFromCache = false;
       isLoading = true;
-      loadingLabel = `Fetching lyrics for "${trackName}"...`;
+      loadingLabel = `Finding native synced lyrics for "${trackName}"...`;
       renderOverlay();
       try {
-        const videoDuration = activeVideoEl && Number.isFinite(activeVideoEl.duration) ? Math.round(activeVideoEl.duration) : void 0;
+        const videoDuration = getActiveVideoDurationSec();
         const lrcRes = await chrome.runtime.sendMessage({
           type: "LYRICLENS_LOOKUP_LRC",
           trackName,
           artistName,
           duration: videoDuration,
           query: parsedTitle.query,
-          rawTitle
+          rawTitle,
+          descriptionText
         });
         if (mySeq !== pipelineSeq) return;
+        candidates = Array.isArray(lrcRes?.candidates) ? lrcRes.candidates : [];
         if (!lrcRes?.ok || !lrcRes.match?.syncedLyrics && !lrcRes.match?.plainLyrics) {
           isLoading = false;
           loadingLabel = "";
-          errorMsg = "No lyrics found on LRCLIB for this video. Open the LyricLens popup to start Live Tab Audio listening.";
+          activeTrack = null;
+          noNativeMatchReason = lrcRes?.noNativeSyncedReason || "No native-language synced LRC found on LRCLIB for this video. Start Live Audio Listening or search manually.";
           renderOverlay();
           return;
         }
-        const parsedLines = lrcRes.match.syncedLyrics ? parseLrc(lrcRes.match.syncedLyrics) : parsePlainLyricsToTimedLines(
-          lrcRes.match.plainLyrics,
-          lrcRes.match.duration || videoDuration || 180
-        );
-        currentRawLinesCount = parsedLines.length;
-        const instantPron = buildInstantPronunciationMap(parsedLines);
-        activeTrack = {
-          cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
-          videoId,
-          title: lrcRes.match.trackName || trackName,
-          artist: lrcRes.match.artistName || artistName,
-          source: "lrc",
-          detectedLanguage: instantPron.detectedLanguage,
-          pronunciationSystem: instantPron.pronunciationSystem,
-          targetLanguage: prefs.targetLanguage,
-          offsetMs: prefs.offsetMs,
-          cachedAt: Date.now(),
-          lines: parsedLines.map((l, i) => ({
-            id: `${videoId}-raw-${i}`,
-            startTimeMs: l.startTimeMs,
-            original: l.original,
-            pronunciation: instantPron.byIndex[i] ?? "",
-            translation: "",
-            isFinal: true
-          }))
-        };
-        loadingLabel = `Translating ${parsedLines.length} lines into ${prefs.targetLanguage}...`;
-        renderOverlay();
-        const batchRes = await chrome.runtime.sendMessage({
-          type: "LYRICLENS_ANNOTATE_BATCH",
-          lines: parsedLines,
-          targetLanguage: prefs.targetLanguage,
-          trackTitle: lrcRes.match.trackName || trackName,
-          artist: lrcRes.match.artistName || artistName
+        await annotateAndApplyLrclibMatch(lrcRes.match, videoId, mySeq, {
+          resetOffset: Boolean(options?.forceFetch)
         });
-        if (mySeq !== pipelineSeq) return;
-        if (!batchRes?.ok || !batchRes.data) {
-          throw new Error(batchRes?.error || "Gemini batch annotation failed.");
-        }
-        const track = {
-          cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
-          videoId,
-          title: lrcRes.match.trackName || trackName,
-          artist: lrcRes.match.artistName || artistName,
-          source: "lrc",
-          detectedLanguage: batchRes.data.detectedLanguage || instantPron.detectedLanguage,
-          pronunciationSystem: batchRes.data.pronunciationSystem || instantPron.pronunciationSystem,
-          targetLanguage: prefs.targetLanguage,
-          usedModel: batchRes.data.usedModel,
-          offsetMs: prefs.offsetMs,
-          cachedAt: Date.now(),
-          lines: batchRes.data.lines.map(
-            (l, i) => ({
-              id: `${videoId}-${i}-${l.startTimeMs}`,
-              startTimeMs: l.startTimeMs,
-              original: l.original,
-              pronunciation: l.pronunciation?.trim() || instantPron.byIndex[i] || "",
-              translation: l.translation,
-              isFinal: true
-            })
-          )
-        };
-        await saveCachedExtensionTrack(track);
-        activeTrack = track;
-        wasFromCache = false;
-        isLoading = false;
-        loadingLabel = "";
-        renderOverlay();
       } catch (err) {
         if (mySeq !== pipelineSeq) return;
         isLoading = false;
@@ -25907,6 +26529,8 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       pipelineSeq += 1;
       activeTrack = null;
       wasFromCache = false;
+      candidates = [];
+      noNativeMatchReason = void 0;
       liveLines = [];
       interimText = "";
       currentRawLinesCount = 0;
@@ -25919,8 +26543,17 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       if (window.location.pathname !== "/watch" && !window.location.hostname.includes("music.youtube")) {
         return;
       }
-      const restored = await restoreSavedSongIfPresent(nextVideoId);
-      if (restored) return;
+      const status = await restoreSavedSongIfPresent(nextVideoId);
+      if (status === "restored") return;
+      if (status === "stale") {
+        const seqAtSchedule = pipelineSeq;
+        window.setTimeout(() => {
+          if (seqAtSchedule === pipelineSeq && getCanonicalVideoId() === nextVideoId) {
+            void runModeAPipeline(void 0, void 0, { forceFetch: true });
+          }
+        }, 600);
+        return;
+      }
       if (overlayVisible && prefs.autoFetchNewSongs) {
         const seqAtSchedule = pipelineSeq;
         window.setTimeout(() => {
@@ -25965,12 +26598,57 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
           onSeekToMs: (ms) => {
             const vid = activeVideoEl || findPrimaryVideoElement();
             if (vid) {
-              vid.currentTime = ms / 1e3;
+              vid.currentTime = Math.max(0, ms) / 1e3;
               renderOverlay();
             }
           },
           onLoadCurrentSong: () => {
             void runModeAPipeline(void 0, void 0, { forceFetch: true });
+          },
+          onRefreshSong: () => {
+            void runModeAPipeline(void 0, void 0, { forceFetch: true });
+          },
+          onSelectCandidate: (candidate) => {
+            const mySeq = ++pipelineSeq;
+            const videoId = getCanonicalVideoId();
+            currentCanonicalVideoId = videoId;
+            mode = "lrc";
+            void annotateAndApplyLrclibMatch(candidate, videoId, mySeq, { resetOffset: true }).catch(
+              (err) => {
+                if (mySeq !== pipelineSeq) return;
+                isLoading = false;
+                loadingLabel = "";
+                errorMsg = err instanceof Error ? err.message : String(err);
+                renderOverlay();
+              }
+            );
+          },
+          onManualSearchLrclib: async (query) => {
+            const res = await chrome.runtime.sendMessage({
+              type: "LYRICLENS_SEARCH_LRC_MANUAL",
+              query,
+              duration: getActiveVideoDurationSec()
+            });
+            if (res?.ok && Array.isArray(res.results)) {
+              candidates = res.results;
+              renderOverlay();
+              return candidates;
+            }
+            return [];
+          },
+          onStartLiveMode: () => {
+            void chrome.runtime.sendMessage({
+              type: "LYRICLENS_START_LIVE",
+              targetLanguage: prefs.targetLanguage
+            }).then((res) => {
+              if (!res?.ok && res?.error) {
+                errorMsg = String(res.error);
+                renderOverlay();
+              }
+            }).catch((err) => {
+              errorMsg = err instanceof Error ? err.message : "Unable to start live audio capture.";
+              renderOverlay();
+            });
           },
           onClose: () => {
             overlayVisible = false;
@@ -26012,6 +26690,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
           overlay?.setVisible(true);
           liveStatus = message.status;
           errorMsg = message.error ?? null;
+          noNativeMatchReason = void 0;
           if (liveStatus === "connecting") {
             liveLines = [];
             interimText = "";

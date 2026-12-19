@@ -19,7 +19,17 @@ import {
   type AnnotationModelSpec,
 } from './src/shared/geminiSchemas.ts';
 import { extractYouTubeVideoId } from './src/shared/lrcParser.ts';
-import type { LrcLine } from './src/shared/types.ts';
+import {
+  extractNativeQueriesFromText,
+  hasNativeAsianScript,
+  isSubtitledForeignUpload,
+  rankLrclibCandidates,
+} from './src/shared/lrcMatcher.ts';
+import {
+  ensureReliablePronunciation,
+  isChineseLyrics,
+} from './src/shared/localPronunciation.ts';
+import type { LrcLine, LrclibTrack } from './src/shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -164,6 +174,8 @@ async function extractNativeQueriesFromYouTube(videoId: string): Promise<{
   queries: string[];
   originalTitle?: string;
   originalArtist?: string;
+  descriptionText?: string;
+  durationSec?: number;
 }> {
   if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return { queries: [] };
   try {
@@ -172,51 +184,27 @@ async function extractNativeQueriesFromYouTube(videoId: string): Promise<{
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Accept-Language': 'en-US,en;q=0.9',
       },
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(4500),
     });
     if (!res.ok) return { queries: [] };
     const html = await res.text();
-    const descMatch = html.match(/"attributedDescription":\{"content":"((?:[^"\\]|\\.)*)"/);
-    if (!descMatch) return { queries: [] };
-    const fullDesc = JSON.parse(`"${descMatch[1]}"`) as string;
-    const firstLines = fullDesc.split(/\r?\n/).slice(0, 4).join(' / ');
 
-    // Split on common separators and look for segments containing CJK/Kana/Hangul characters
-    const segments = firstLines
-      .split(/[\/|｜\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const nativeQueries: string[] = [];
-    let originalTitle: string | undefined;
-    let originalArtist: string | undefined;
-
-    for (const seg of segments) {
-      if (!/[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(seg)) continue;
-      // Handle "Song Title - Artist" or "Song Title — Artist"
-      const dashParts = seg.split(/\s*[-–—]\s*/).map((p) => p.trim()).filter(Boolean);
-      if (dashParts.length >= 2 && /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(dashParts[0])) {
-        const cleanSong = dashParts[0].replace(/[《》「」『』【】]/g, '').trim();
-        const cleanArtist = dashParts[1].split(/[,，、&]/)[0].trim();
-        if (cleanSong.length >= 2) {
-          originalTitle ??= cleanSong;
-          originalArtist ??= cleanArtist;
-          nativeQueries.push(cleanSong);
-          if (cleanArtist) nativeQueries.push(`${cleanSong} ${cleanArtist}`);
-        }
-      } else {
-        const cleaned = seg.replace(/[《》「」『』【】]/g, '').trim();
-        if (cleaned.length >= 2 && cleaned.length <= 40) {
-          originalTitle ??= cleaned;
-          nativeQueries.push(cleaned);
-        }
-      }
+    let durationSec: number | undefined;
+    const lenMatch = html.match(/"lengthSeconds":"(\d+)"/);
+    if (lenMatch) {
+      const parsedLen = Number(lenMatch[1]);
+      if (Number.isFinite(parsedLen) && parsedLen > 0) durationSec = parsedLen;
     }
 
+    const descMatch = html.match(/"attributedDescription":\{"content":"((?:[^"\\]|\\.)*)"/);
+    if (!descMatch) return { queries: [], durationSec };
+    const fullDesc = JSON.parse(`"${descMatch[1]}"`) as string;
+    const extracted = extractNativeQueriesFromText(fullDesc);
+
     return {
-      queries: Array.from(new Set(nativeQueries)),
-      originalTitle,
-      originalArtist,
+      ...extracted,
+      descriptionText: fullDesc.slice(0, 800),
+      durationSec,
     };
   } catch {
     return { queries: [] };
@@ -264,25 +252,17 @@ async function resolveLocalizedTitleWithGemini(rawTitle: string): Promise<{
   }
 }
 
-async function queryLrclibSearch(q: string) {
+async function queryLrclibSearch(q: string): Promise<LrclibTrack[]> {
+  const trimmed = q.trim();
+  if (!trimmed) return [];
   const searchRes = await fetch(
-    `https://lrclib.net/api/search?${new URLSearchParams({ q }).toString()}`,
+    `https://lrclib.net/api/search?${new URLSearchParams({ q: trimmed }).toString()}`,
     { headers: { 'User-Agent': LRCLIB_USER_AGENT } }
   );
   if (!searchRes.ok) return [];
-  const list = (await searchRes.json()) as Array<{
-    id: number;
-    trackName: string;
-    artistName: string;
-    syncedLyrics?: string | null;
-    plainLyrics?: string | null;
-    duration?: number;
-  }>;
+  const list = (await searchRes.json()) as LrclibTrack[];
   if (!Array.isArray(list)) return [];
-  return [
-    ...list.filter((c) => Boolean(c.syncedLyrics)),
-    ...list.filter((c) => !c.syncedLyrics && Boolean(c.plainLyrics)),
-  ];
+  return list.filter((c) => Boolean(c.syncedLyrics || c.plainLyrics));
 }
 
 async function startServer() {
@@ -339,11 +319,11 @@ async function startServer() {
     }
   });
 
-  // LRCLIB precise lookup (/api/get) with /api/search + YouTube description + Gemini native-title resolution fallback
+  // LRCLIB precise lookup (/api/get) with /api/search + YouTube description + duration & native-script ranking
   app.get('/api/lrclib/lookup', async (req, res) => {
     const trackName = String(req.query.track_name ?? '').trim();
     const artistName = String(req.query.artist_name ?? '').trim();
-    const durationRaw = req.query.duration ? Number(req.query.duration) : undefined;
+    let durationSec = req.query.duration ? Number(req.query.duration) : undefined;
     const queryFallback = String(req.query.q ?? '').trim();
     const rawTitle = String(req.query.raw_title ?? '').trim() || queryFallback || trackName;
     const videoId = String(req.query.video_id ?? '').trim();
@@ -354,67 +334,97 @@ async function startServer() {
     }
 
     try {
-      // 1. Try exact /api/get when both track_name and artist_name are provided
-      if (trackName && artistName) {
-        const getParams = new URLSearchParams({
-          track_name: trackName,
-          artist_name: artistName,
-        });
-        if (durationRaw && Number.isFinite(durationRaw) && durationRaw > 0) {
-          getParams.set('duration', String(Math.round(durationRaw)));
-        }
-
-        const getRes = await fetch(`https://lrclib.net/api/get?${getParams.toString()}`, {
-          headers: { 'User-Agent': LRCLIB_USER_AGENT },
-        });
-        if (getRes.ok) {
-          const item = await getRes.json();
-          if (item && (item.syncedLyrics || item.plainLyrics)) {
-            res.json({ match: item, candidates: [item] });
-            return;
-          }
-        }
-      }
-
-      let candidates: Awaited<ReturnType<typeof queryLrclibSearch>> = [];
+      const allCandidates: LrclibTrack[] = [];
+      const nativeTitles: string[] = [];
+      let descriptionText = '';
       let resolvedMeta: {
         originalTitle: string;
         originalArtist: string;
         matchedQuery: string;
       } | null = null;
 
-      const hasNativeScript = /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(
-        `${trackName} ${rawTitle}`
-      );
-
-      // 2. Zero-quota YouTube description extraction FIRST when video title is Latin/translated (e.g. Vietsub/Engsub)
-      //    so LRCLIB matches the original Chinese/Japanese/Korean lyrics rather than a translated fan upload.
-      if (videoId && !hasNativeScript) {
+      // 1. Extract native cues + real video lengthSeconds from YouTube page at zero quota
+      if (videoId) {
         const ytNative = await extractNativeQueriesFromYouTube(videoId);
-        for (const q of ytNative.queries) {
+        if (ytNative.descriptionText) descriptionText = ytNative.descriptionText;
+        if (!durationSec && ytNative.durationSec) durationSec = ytNative.durationSec;
+        if (ytNative.originalTitle) nativeTitles.push(ytNative.originalTitle);
+
+        for (const q of ytNative.queries.slice(0, 4)) {
           const found = await queryLrclibSearch(q);
           if (found.length > 0) {
-            candidates = found;
-            resolvedMeta = {
-              originalTitle: ytNative.originalTitle || found[0].trackName,
-              originalArtist: ytNative.originalArtist || found[0].artistName,
-              matchedQuery: q,
-            };
-            break;
+            allCandidates.push(...found);
+            if (!resolvedMeta && found.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))) {
+              resolvedMeta = {
+                originalTitle: ytNative.originalTitle || found[0].trackName,
+                originalArtist: ytNative.originalArtist || found[0].artistName,
+                matchedQuery: q,
+              };
+            }
+            const nativeSyncedCount = allCandidates.filter(
+              (t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics)
+            ).length;
+            if (nativeSyncedCount >= 4) break;
           }
         }
       }
 
-      // 3. Fallback to /api/search with the provided title/query
-      if (candidates.length === 0) {
-        const initialQuery = queryFallback || [artistName, trackName].filter(Boolean).join(' ');
-        candidates = await queryLrclibSearch(initialQuery);
+      // Also extract native cues directly from rawTitle if present
+      const titleExtracted = extractNativeQueriesFromText(rawTitle);
+      if (titleExtracted.originalTitle) nativeTitles.push(titleExtracted.originalTitle);
+      for (const q of titleExtracted.queries.slice(0, 3)) {
+        const found = await queryLrclibSearch(q);
+        allCandidates.push(...found);
       }
 
-      // 4. Smart fallback: resolve original native song title & artist via gemini-4-hydrogen and retry LRCLIB
-      if (candidates.length === 0 && rawTitle) {
-        const resolved = await resolveLocalizedTitleWithGemini(rawTitle);
+      const preferNative = isSubtitledForeignUpload(rawTitle, descriptionText);
+
+      // 2. Try exact /api/get when trackName + artistName exist (for non-subtitled uploads or if native list is empty)
+      if (trackName && artistName && (!preferNative || allCandidates.length === 0)) {
+        const getParams = new URLSearchParams({
+          track_name: trackName,
+          artist_name: artistName,
+        });
+        if (durationSec && Number.isFinite(durationSec) && durationSec > 0) {
+          getParams.set('duration', String(Math.round(durationSec)));
+        }
+
+        const getRes = await fetch(`https://lrclib.net/api/get?${getParams.toString()}`, {
+          headers: { 'User-Agent': LRCLIB_USER_AGENT },
+        });
+        if (getRes.ok) {
+          const item = (await getRes.json()) as LrclibTrack;
+          if (item && (item.syncedLyrics || item.plainLyrics)) {
+            allCandidates.push(item);
+          }
+        }
+      }
+
+      // 3. Fallback to /api/search with the provided title/query if we still lack native synced lyrics
+      const hasNativeSyncedYet = allCandidates.some(
+        (t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics)
+      );
+      if (!preferNative || !hasNativeSyncedYet) {
+        const initialQuery = queryFallback || [artistName, trackName].filter(Boolean).join(' ');
+        if (initialQuery) {
+          const found = await queryLrclibSearch(initialQuery);
+          allCandidates.push(...found);
+        }
+      }
+
+      // 4. Smart Gemini native-title resolution fallback when zero matches OR subtitled upload has no native synced LRC
+      const needsGeminiResolve =
+        rawTitle &&
+        (allCandidates.length === 0 ||
+          (preferNative &&
+            !allCandidates.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))));
+
+      if (needsGeminiResolve) {
+        const resolved = await resolveLocalizedTitleWithGemini(
+          descriptionText ? `${rawTitle}\n\n${descriptionText.slice(0, 360)}` : rawTitle
+        );
         if (resolved) {
+          if (resolved.originalTitle) nativeTitles.push(resolved.originalTitle);
           const queries = Array.from(
             new Set([
               ...resolved.searchQueries,
@@ -423,25 +433,36 @@ async function startServer() {
             ])
           ).filter(Boolean);
 
-          for (const q of queries) {
+          for (const q of queries.slice(0, 4)) {
             const found = await queryLrclibSearch(q);
             if (found.length > 0) {
-              candidates = found;
-              resolvedMeta = {
-                originalTitle: resolved.originalTitle,
-                originalArtist: resolved.originalArtist,
-                matchedQuery: q,
-              };
-              break;
+              allCandidates.push(...found);
+              if (found.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))) {
+                resolvedMeta = {
+                  originalTitle: resolved.originalTitle,
+                  originalArtist: resolved.originalArtist,
+                  matchedQuery: q,
+                };
+                break;
+              }
             }
           }
         }
       }
 
+      const ranked = rankLrclibCandidates(allCandidates, {
+        rawTitle,
+        descriptionText,
+        durationSec,
+        nativeTitles,
+        preferNativeScript: preferNative,
+      });
+
       res.json({
-        match: candidates[0] ?? null,
-        candidates: candidates.slice(0, 12),
+        match: ranked.match,
+        candidates: ranked.candidates.slice(0, 15),
         resolvedMeta,
+        noNativeSyncedReason: ranked.noNativeSyncedReason,
       });
     } catch (err) {
       res.status(502).json({
@@ -450,25 +471,23 @@ async function startServer() {
     }
   });
 
-  // LRCLIB broad search endpoint
+  // LRCLIB broad manual search endpoint (with duration delta & native-script metadata)
   app.get('/api/lrclib/search', async (req, res) => {
     const q = String(req.query.q ?? '').trim();
+    const durationSec = req.query.duration ? Number(req.query.duration) : undefined;
     if (!q) {
       res.status(400).json({ error: 'Search query q is required.' });
       return;
     }
 
     try {
-      const params = new URLSearchParams({ q });
-      const lrclibRes = await fetch(`https://lrclib.net/api/search?${params.toString()}`, {
-        headers: { 'User-Agent': LRCLIB_USER_AGENT },
+      const rawList = await queryLrclibSearch(q);
+      const ranked = rankLrclibCandidates(rawList, {
+        rawTitle: q,
+        durationSec: durationSec && Number.isFinite(durationSec) ? durationSec : undefined,
+        preferNativeScript: false,
       });
-      if (!lrclibRes.ok) {
-        res.status(lrclibRes.status).json({ error: `LRCLIB error (${lrclibRes.status}).` });
-        return;
-      }
-      const list = await lrclibRes.json();
-      res.json({ results: Array.isArray(list) ? list.slice(0, 15) : [] });
+      res.json({ results: ranked.candidates.slice(0, 15) });
     } catch (err) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Failed to search lrclib.net.',
@@ -525,15 +544,21 @@ async function startServer() {
       }
     }
 
+    const chineseTrack = isChineseLyrics(safeLines);
+
     return {
-      detectedLanguage: parsed.detectedLanguage || 'Auto-detected',
-      pronunciationSystem: parsed.pronunciationSystem || 'Romanization',
+      detectedLanguage: chineseTrack
+        ? 'Mandarin Chinese'
+        : parsed.detectedLanguage || 'Auto-detected',
+      pronunciationSystem: chineseTrack
+        ? 'Tone-marked Pinyin'
+        : parsed.pronunciationSystem || 'Romanization',
       lines: safeLines.map((src) => {
         const hit = byOriginal.get(src.original);
         return {
           startTimeMs: src.startTimeMs,
           original: src.original,
-          pronunciation: hit?.pronunciation ?? '',
+          pronunciation: ensureReliablePronunciation(src.original, hit?.pronunciation),
           translation: hit?.translation ?? '',
         };
       }),

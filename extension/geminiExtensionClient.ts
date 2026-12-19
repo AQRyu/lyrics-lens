@@ -9,6 +9,16 @@ import {
   getModelChain,
   type AnnotationModelSpec,
 } from '../src/shared/geminiSchemas.ts';
+import {
+  extractNativeQueriesFromText,
+  hasNativeAsianScript,
+  isSubtitledForeignUpload,
+  rankLrclibCandidates,
+} from '../src/shared/lrcMatcher.ts';
+import {
+  ensureReliablePronunciation,
+  isChineseLyrics,
+} from '../src/shared/localPronunciation.ts';
 import type {
   BatchAnnotationResponse,
   LrcLine,
@@ -16,7 +26,7 @@ import type {
   SingleLineAnnotationResponse,
 } from '../src/shared/types.ts';
 
-const LRCLIB_USER_AGENT = 'LyricLens Chrome Extension v1.0 (https://lrclib.net)';
+const LRCLIB_USER_AGENT = 'LyricLens Chrome Extension v1.1 (https://lrclib.net)';
 
 async function runExtensionModelFallback<T>(
   preferredModel: string | undefined,
@@ -42,17 +52,29 @@ async function runExtensionModelFallback<T>(
 }
 
 async function searchLrclibQuery(q: string): Promise<LrclibTrack[]> {
+  const trimmed = q.trim();
+  if (!trimmed) return [];
   const res = await fetch(
-    `https://lrclib.net/api/search?${new URLSearchParams({ q }).toString()}`,
+    `https://lrclib.net/api/search?${new URLSearchParams({ q: trimmed }).toString()}`,
     { headers: { 'User-Agent': LRCLIB_USER_AGENT } }
   );
   if (!res.ok) return [];
   const list = (await res.json()) as LrclibTrack[];
   if (!Array.isArray(list)) return [];
-  return [
-    ...list.filter((t) => Boolean(t.syncedLyrics)),
-    ...list.filter((t) => !t.syncedLyrics && Boolean(t.plainLyrics)),
-  ];
+  return list.filter((t) => Boolean(t.syncedLyrics || t.plainLyrics));
+}
+
+export async function searchLrclibManualInExtension(params: {
+  query: string;
+  duration?: number;
+}): Promise<LrclibTrack[]> {
+  const raw = await searchLrclibQuery(params.query);
+  const ranked = rankLrclibCandidates(raw, {
+    rawTitle: params.query,
+    durationSec: params.duration,
+    preferNativeScript: false,
+  });
+  return ranked.candidates.slice(0, 15);
 }
 
 export async function fetchLrclibInExtension(params: {
@@ -61,9 +83,50 @@ export async function fetchLrclibInExtension(params: {
   duration?: number;
   query?: string;
   rawTitle?: string;
+  descriptionText?: string;
   apiKey?: string;
-}): Promise<{ match: LrclibTrack | null; candidates: LrclibTrack[] }> {
-  if (params.trackName && params.artistName) {
+}): Promise<{
+  match: LrclibTrack | null;
+  candidates: LrclibTrack[];
+  resolvedMeta?: { originalTitle: string; originalArtist: string; matchedQuery: string } | null;
+  noNativeSyncedReason?: string;
+}> {
+  const rawTitle = params.rawTitle || params.query || params.trackName || '';
+  const descriptionText = params.descriptionText || '';
+  const preferNative = isSubtitledForeignUpload(rawTitle, descriptionText);
+  const allCandidates: LrclibTrack[] = [];
+  const nativeTitles: string[] = [];
+  let resolvedMeta: { originalTitle: string; originalArtist: string; matchedQuery: string } | null =
+    null;
+
+  // 1. Extract native CJK/Kana/Hangul queries from YouTube title + DOM description FIRST (zero quota!)
+  const combinedSource = [rawTitle, descriptionText].filter(Boolean).join('\n');
+  const extracted = extractNativeQueriesFromText(combinedSource);
+  if (extracted.originalTitle) {
+    nativeTitles.push(extracted.originalTitle);
+  }
+
+  for (const nativeQ of extracted.queries.slice(0, 4)) {
+    const found = await searchLrclibQuery(nativeQ);
+    if (found.length > 0) {
+      allCandidates.push(...found);
+      if (!resolvedMeta && found.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))) {
+        resolvedMeta = {
+          originalTitle: extracted.originalTitle || found[0].trackName,
+          originalArtist: extracted.originalArtist || found[0].artistName,
+          matchedQuery: nativeQ,
+        };
+      }
+      // Stop querying once we have multiple native synced hits to compare by duration
+      const nativeSyncedCount = allCandidates.filter(
+        (t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics)
+      ).length;
+      if (nativeSyncedCount >= 4) break;
+    }
+  }
+
+  // 2. Try exact /api/get when trackName + artistName exist (especially when not a subtitled upload, or if native search was empty)
+  if (params.trackName && params.artistName && (!preferNative || allCandidates.length === 0)) {
     const qs = new URLSearchParams({
       track_name: params.trackName,
       artist_name: params.artistName,
@@ -77,28 +140,42 @@ export async function fetchLrclibInExtension(params: {
     if (getRes.ok) {
       const item = (await getRes.json()) as LrclibTrack;
       if (item && (item.syncedLyrics || item.plainLyrics)) {
-        return { match: item, candidates: [item] };
+        allCandidates.push(item);
       }
     }
   }
 
-  const q =
-    params.query ||
-    [params.artistName, params.trackName].filter(Boolean).join(' ').trim();
-  if (!q) {
-    return { match: null, candidates: [] };
+  // 3. Fallback search with the standard cleaned query if we don't have a strong native synced candidate yet
+  const hasNativeSyncedYet = allCandidates.some(
+    (t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics)
+  );
+  const baseQuery =
+    params.query || [params.artistName, params.trackName].filter(Boolean).join(' ').trim();
+  if (baseQuery && (!preferNative || !hasNativeSyncedYet)) {
+    const found = await searchLrclibQuery(baseQuery);
+    allCandidates.push(...found);
   }
 
-  let sorted = await searchLrclibQuery(q);
+  // 4. Smart Gemini native-title resolution fallback:
+  //    Trigger if zero matches OR if this is a subtitled foreign upload (e.g. Vietsub/Engsub)
+  //    that still has NO native-script synced lyrics yet!
+  const needsGeminiTitleResolution =
+    params.apiKey &&
+    rawTitle &&
+    (allCandidates.length === 0 ||
+      (preferNative &&
+        !allCandidates.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))));
 
-  // Smart fallback: resolve translated/localized upload titles (e.g., Vietsub/Engsub) via multi-model Gemini failover
-  if (sorted.length === 0 && params.apiKey && (params.rawTitle || q)) {
+  if (needsGeminiTitleResolution) {
     try {
-      const ai = new GoogleGenAI({ apiKey: params.apiKey });
+      const ai = new GoogleGenAI({ apiKey: params.apiKey! });
+      const contextSnippet = descriptionText
+        ? `${rawTitle}\n\nVideo description excerpt:\n${descriptionText.slice(0, 400)}`
+        : rawTitle;
       const { data: interaction } = await runExtensionModelFallback('auto', (spec) =>
         ai.interactions.create({
           model: spec.id,
-          input: `Identify the original song title, artist, and best LRCLIB search queries for:\n${params.rawTitle || q}`,
+          input: `Identify the original native-language song title, artist, and best LRCLIB search queries for:\n${contextSnippet}`,
           system_instruction: TITLE_RESOLUTION_SYSTEM_INSTRUCTION,
           generation_config: { thinking_level: spec.thinkingLevel },
           response_format: {
@@ -116,14 +193,29 @@ export async function fetchLrclibInExtension(params: {
           originalArtist: string;
           searchQueries: string[];
         };
+        if (resolved.originalTitle) {
+          nativeTitles.push(resolved.originalTitle);
+        }
         const queries = Array.from(
-          new Set([...resolved.searchQueries, resolved.originalTitle])
+          new Set([
+            ...resolved.searchQueries,
+            resolved.originalTitle,
+            `${resolved.originalTitle} ${resolved.originalArtist}`.trim(),
+          ])
         ).filter(Boolean);
-        for (const candidateQuery of queries) {
+
+        for (const candidateQuery of queries.slice(0, 4)) {
           const found = await searchLrclibQuery(candidateQuery);
           if (found.length > 0) {
-            sorted = found;
-            break;
+            allCandidates.push(...found);
+            if (found.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))) {
+              resolvedMeta = {
+                originalTitle: resolved.originalTitle,
+                originalArtist: resolved.originalArtist,
+                matchedQuery: candidateQuery,
+              };
+              break;
+            }
           }
         }
       }
@@ -132,15 +224,26 @@ export async function fetchLrclibInExtension(params: {
     }
   }
 
+  const ranked = rankLrclibCandidates(allCandidates, {
+    rawTitle,
+    descriptionText,
+    durationSec: params.duration,
+    nativeTitles,
+    preferNativeScript: preferNative,
+  });
+
   return {
-    match: sorted[0] ?? null,
-    candidates: sorted.slice(0, 10),
+    match: ranked.match,
+    candidates: ranked.candidates.slice(0, 15),
+    resolvedMeta,
+    noNativeSyncedReason: ranked.noNativeSyncedReason,
   };
 }
 
 /**
  * Mode A batch annotation executed in the extension service worker using the user's
- * chrome.storage.local Gemini API key with multi-model auto-failover.
+ * chrome.storage.local Gemini API key with deduplication, multi-model auto-failover,
+ * and guaranteed Chinese tone-marked Pinyin safeguard.
  */
 export async function annotateBatchInExtension(params: {
   apiKey: string;
@@ -157,8 +260,17 @@ export async function annotateBatchInExtension(params: {
     original: l.original.trim(),
   }));
 
+  // Deduplicate repeated chorus lines for faster structured output
+  const uniqueMap = new Map<string, { startTimeMs: number; original: string }>();
+  for (const item of safeLines) {
+    if (item.original && !uniqueMap.has(item.original)) {
+      uniqueMap.set(item.original, item);
+    }
+  }
+  const uniqueLines = Array.from(uniqueMap.values());
+
   const trackHeader = [params.trackTitle, params.artist].filter(Boolean).join(' — ');
-  const prompt = `${trackHeader ? `Song: ${trackHeader}\n` : ''}Target Translation Language: ${params.targetLanguage}\n\nAnnotate all ${safeLines.length} timestamped lyric lines:\n${JSON.stringify(safeLines)}`;
+  const prompt = `${trackHeader ? `Song: ${trackHeader}\n` : ''}Target Translation Language: ${params.targetLanguage}\n\nAnnotate all ${uniqueLines.length} unique timestamped lyric lines:\n${JSON.stringify(uniqueLines)}`;
 
   const { data: interaction, usedModel } = await runExtensionModelFallback(params.model, (spec) =>
     ai.interactions.create({
@@ -181,16 +293,44 @@ export async function annotateBatchInExtension(params: {
   }
 
   const parsed = JSON.parse(text) as BatchAnnotationResponse;
+  const byOriginal = new Map<string, { pronunciation: string; translation: string }>();
+  uniqueLines.forEach((u, idx) => {
+    const m = parsed.lines?.[idx];
+    if (m) {
+      byOriginal.set(u.original, {
+        pronunciation: m.pronunciation ?? '',
+        translation: m.translation ?? '',
+      });
+    }
+  });
+  for (const m of parsed.lines ?? []) {
+    if (m.original && !byOriginal.has(m.original)) {
+      byOriginal.set(m.original, {
+        pronunciation: m.pronunciation ?? '',
+        translation: m.translation ?? '',
+      });
+    }
+  }
+
+  const chineseTrack = isChineseLyrics(safeLines);
+
   return {
-    detectedLanguage: parsed.detectedLanguage || 'Auto-detected',
-    pronunciationSystem: parsed.pronunciationSystem || 'Romanization',
+    detectedLanguage: chineseTrack
+      ? 'Mandarin Chinese'
+      : parsed.detectedLanguage || 'Auto-detected',
+    pronunciationSystem: chineseTrack
+      ? 'Tone-marked Pinyin'
+      : parsed.pronunciationSystem || 'Romanization',
     usedModel,
-    lines: safeLines.map((src, idx) => ({
-      startTimeMs: src.startTimeMs,
-      original: src.original,
-      pronunciation: parsed.lines?.[idx]?.pronunciation ?? '',
-      translation: parsed.lines?.[idx]?.translation ?? '',
-    })),
+    lines: safeLines.map((src) => {
+      const hit = byOriginal.get(src.original);
+      return {
+        startTimeMs: src.startTimeMs,
+        original: src.original,
+        pronunciation: ensureReliablePronunciation(src.original, hit?.pronunciation),
+        translation: hit?.translation ?? '',
+      };
+    }),
   };
 }
 
@@ -234,5 +374,10 @@ export async function annotateSingleLineInExtension(params: {
   if (!text) {
     throw new Error(`Empty line annotation from ${usedModel}.`);
   }
-  return { ...(JSON.parse(text) as SingleLineAnnotationResponse), usedModel };
+  const parsed = JSON.parse(text) as SingleLineAnnotationResponse;
+  return {
+    ...parsed,
+    pronunciation: ensureReliablePronunciation(params.line, parsed.pronunciation),
+    usedModel,
+  };
 }

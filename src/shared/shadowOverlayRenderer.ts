@@ -4,6 +4,7 @@ import {
   type AnnotatedLine,
   type AnnotatedTrack,
   type LiveSessionStatus,
+  type LrclibTrack,
   type OverlayPreferences,
   type PipelineMode,
 } from './types.ts';
@@ -25,6 +26,9 @@ export interface OverlayState {
   loadingLabel?: string;
   error?: string | null;
   isSavedFromCache?: boolean;
+  candidates?: LrclibTrack[];
+  searchQueryHint?: string;
+  noNativeMatchReason?: string;
   emptyPrompt?: string;
   emptyActionLabel?: string;
   prefs: OverlayPreferences;
@@ -35,6 +39,10 @@ export interface OverlayCallbacks {
   onTargetLanguageChange: (language: string) => void;
   onSeekToMs?: (ms: number) => void;
   onLoadCurrentSong?: () => void;
+  onRefreshSong?: () => void;
+  onSelectCandidate?: (candidate: LrclibTrack) => void;
+  onManualSearchLrclib?: (query: string) => Promise<LrclibTrack[]>;
+  onStartLiveMode?: () => void;
   onCopySuccess?: (message: string) => void;
   onClose?: () => void;
 }
@@ -55,9 +63,9 @@ const SHADOW_STYLES = `
   position: var(--ll-position, fixed);
   top: 0;
   left: 0;
-  width: min(560px, calc(100% - 28px));
+  width: min(580px, calc(100% - 28px));
   z-index: 2147483640;
-  background: rgba(11, 13, 17, 0.84);
+  background: rgba(11, 13, 17, 0.86);
   backdrop-filter: blur(22px) saturate(140%);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -78,11 +86,11 @@ const SHADOW_STYLES = `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 10px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   cursor: grab;
-  background: rgba(18, 21, 28, 0.65);
+  background: rgba(18, 21, 28, 0.68);
 }
 
 .ll-header:active {
@@ -130,7 +138,7 @@ const SHADOW_STYLES = `
 }
 
 .ll-meta-inline {
-  font-size: 12px;
+  font-size: 11.5px;
   color: #94A0B8;
   white-space: nowrap;
   overflow: hidden;
@@ -140,7 +148,7 @@ const SHADOW_STYLES = `
 .ll-header-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -152,14 +160,14 @@ const SHADOW_STYLES = `
   font-family: inherit;
   font-size: 11px;
   font-weight: 500;
-  height: 28px;
-  padding: 0 9px;
+  height: 27px;
+  padding: 0 8px;
   border-radius: 7px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   white-space: nowrap;
   transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
 }
@@ -168,6 +176,12 @@ const SHADOW_STYLES = `
   background: rgba(255, 255, 255, 0.11);
   color: #FFFFFF;
   border-color: rgba(255, 255, 255, 0.2);
+}
+
+.ll-icon-btn[data-active="true"] {
+  background: rgba(245, 158, 11, 0.18);
+  color: #FBBF24;
+  border-color: rgba(245, 158, 11, 0.42);
 }
 
 .ll-icon-btn:focus-visible {
@@ -282,17 +296,171 @@ const SHADOW_STYLES = `
   font-size: 11px;
   color: #FBBF24;
   padding: 0 5px;
-  min-width: 44px;
+  min-width: 46px;
   text-align: center;
   cursor: pointer;
   background: transparent;
   border: none;
 }
 
-.ll-body {
-  max-height: 270px;
+/* Inline Match Switcher Drawer */
+.ll-drawer {
+  background: rgba(16, 19, 27, 0.96);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ll-drawer-search {
+  display: flex;
+  gap: 6px;
+}
+
+.ll-drawer-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #0B0D11;
+  color: #F1F3F7;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.ll-drawer-input:focus {
+  border-color: rgba(245, 158, 11, 0.65);
+}
+
+.ll-btn-primary {
+  appearance: none;
+  border: none;
+  background: #F59E0B;
+  color: #0B0D11;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease;
+}
+
+.ll-btn-primary:hover {
+  background: #FBBF24;
+}
+
+.ll-btn-secondary {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #E2E8F0;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.ll-btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.ll-match-list {
+  max-height: 196px;
   overflow-y: auto;
-  padding: 16px 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ll-match-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.ll-match-list::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+.ll-match-item {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.ll-match-item:hover {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.ll-match-item[data-current="true"] {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.48);
+}
+
+.ll-match-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ll-match-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #F8FAFC;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ll-match-meta {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: #94A0B8;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ll-match-meta-synced {
+  color: #FBBF24;
+}
+
+.ll-match-preview {
+  font-size: 11.5px;
+  color: #94A0B8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ll-body {
+  max-height: 276px;
+  overflow-y: auto;
+  padding: 14px 16px 18px;
   scroll-behavior: smooth;
   position: relative;
 }
@@ -330,12 +498,12 @@ const SHADOW_STYLES = `
 }
 
 .ll-line.ll-clickable:hover {
-  opacity: 0.82;
+  opacity: 0.86;
   background: rgba(255, 255, 255, 0.05);
 }
 
 .ll-line.ll-near {
-  opacity: 0.66;
+  opacity: 0.68;
 }
 
 .ll-line.ll-active {
@@ -350,6 +518,13 @@ const SHADOW_STYLES = `
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+}
+
+.ll-line-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .ll-original {
@@ -377,7 +552,35 @@ const SHADOW_STYLES = `
 }
 
 .ll-line.ll-active .ll-time-seek {
-  color: rgba(251, 191, 36, 0.85);
+  color: rgba(251, 191, 36, 0.88);
+}
+
+.ll-sync-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(11, 13, 17, 0.65);
+  color: #CBD5E1;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 150ms ease, background 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.ll-line:hover .ll-sync-btn,
+.ll-line:focus-within .ll-sync-btn,
+.ll-line.ll-active .ll-sync-btn {
+  opacity: 1;
+}
+
+.ll-sync-btn:hover {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #FBBF24;
 }
 
 .ll-pronunciation {
@@ -428,15 +631,35 @@ const SHADOW_STYLES = `
 }
 
 .ll-empty, .ll-error {
-  padding: 24px 14px;
+  padding: 22px 14px;
   text-align: center;
   color: #94A0B8;
-  font-size: 13.5px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .ll-error {
   color: #FCA5A5;
+}
+
+.ll-empty-actions {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.ll-notice-banner {
+  font-size: 11.5px;
+  color: #FDE68A;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.24);
+  line-height: 1.45;
 }
 
 .ll-skeleton {
@@ -496,11 +719,16 @@ const SHADOW_STYLES = `
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 6px 14px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
   font-size: 11px;
   color: #7D879C;
   background: rgba(11, 13, 17, 0.5);
+}
+
+.ll-footer-status {
+  color: #FBBF24;
 }
 
 .ll-hidden {
@@ -519,11 +747,16 @@ export class ShadowLyricsOverlay {
   private headerEl: HTMLDivElement;
   private metaEl: HTMLSpanElement;
   private toolbarEl: HTMLDivElement;
+  private drawerEl: HTMLDivElement;
+  private drawerInputEl: HTMLInputElement;
+  private drawerListEl: HTMLDivElement;
   private bodyEl: HTMLDivElement;
   private collapsedEl: HTMLDivElement;
   private footerEl: HTMLDivElement;
   private exportMenuEl: HTMLDivElement;
 
+  private matchesBtn: HTMLButtonElement;
+  private refreshBtn: HTMLButtonElement;
   private origBtn: HTMLButtonElement;
   private pronBtn: HTMLButtonElement;
   private transBtn: HTMLButtonElement;
@@ -537,7 +770,13 @@ export class ShadowLyricsOverlay {
   private callbacks: OverlayCallbacks;
   private lastActiveIndex = -2;
   private lastLinesSignature = '';
+  private lastDrawerSignature = '';
   private exportMenuOpen = false;
+  private matchDrawerOpen = false;
+  private isSearchingManual = false;
+  private manualCandidates: LrclibTrack[] | null = null;
+  private syncFeedbackText = '';
+  private syncFeedbackTimer: number | null = null;
   private isDragging = false;
   private dragOffset = { x: 0, y: 0 };
   private boundsContainer: HTMLElement | null;
@@ -586,7 +825,11 @@ export class ShadowLyricsOverlay {
     const grip = document.createElement('div');
     grip.className = 'll-grip';
     grip.setAttribute('aria-hidden', 'true');
-    grip.append(document.createElement('span'), document.createElement('span'), document.createElement('span'));
+    grip.append(
+      document.createElement('span'),
+      document.createElement('span'),
+      document.createElement('span')
+    );
 
     const titleWrap = document.createElement('div');
     titleWrap.className = 'll-title-wrap';
@@ -600,6 +843,27 @@ export class ShadowLyricsOverlay {
 
     const headerActions = document.createElement('div');
     headerActions.className = 'll-header-actions';
+
+    this.matchesBtn = document.createElement('button');
+    this.matchesBtn.className = 'll-icon-btn';
+    this.matchesBtn.type = 'button';
+    this.matchesBtn.textContent = 'Matches';
+    this.matchesBtn.title = 'Switch LRCLIB version or search manually';
+    this.matchesBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleMatchDrawer(!this.matchDrawerOpen);
+    });
+
+    this.refreshBtn = document.createElement('button');
+    this.refreshBtn.className = 'll-icon-btn';
+    this.refreshBtn.type = 'button';
+    this.refreshBtn.textContent = 'Refresh';
+    this.refreshBtn.title = 'Re-fetch native lyrics for this song (bypass cache)';
+    this.refreshBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.manualCandidates = null;
+      this.callbacks.onRefreshSong?.();
+    });
 
     this.copyBtn = document.createElement('button');
     this.copyBtn.className = 'll-icon-btn';
@@ -620,7 +884,7 @@ export class ShadowLyricsOverlay {
       this.callbacks.onUpdatePrefs({ collapsed: !this.state.prefs.collapsed });
     });
 
-    headerActions.append(this.copyBtn, this.collapseBtn);
+    headerActions.append(this.matchesBtn, this.refreshBtn, this.copyBtn, this.collapseBtn);
 
     if (callbacks.onClose) {
       const closeBtn = document.createElement('button');
@@ -708,9 +972,10 @@ export class ShadowLyricsOverlay {
     this.offsetValBtn = document.createElement('button');
     this.offsetValBtn.type = 'button';
     this.offsetValBtn.className = 'll-offset-val';
-    this.offsetValBtn.title = 'Click to reset timing offset';
+    this.offsetValBtn.title = 'Click to reset timing offset to 0.0s';
     this.offsetValBtn.addEventListener('click', () => {
       this.callbacks.onUpdatePrefs({ offsetMs: 0 });
+      this.showSyncFeedback('Timing offset reset to 0.0s');
     });
 
     const plusBtn = document.createElement('button');
@@ -725,6 +990,46 @@ export class ShadowLyricsOverlay {
     this.offsetGroupEl.append(minusBtn, this.offsetValBtn, plusBtn);
     rightControls.append(this.langSelect, this.offsetGroupEl);
     this.toolbarEl.append(toggleGroup, rightControls);
+
+    // Inline Match Switcher Drawer
+    this.drawerEl = document.createElement('div');
+    this.drawerEl.className = 'll-drawer ll-hidden';
+
+    const searchRow = document.createElement('form');
+    searchRow.className = 'll-drawer-search';
+    searchRow.addEventListener('submit', (e) => {
+      e.preventDefault();
+      void this.runManualDrawerSearch();
+    });
+
+    this.drawerInputEl = document.createElement('input');
+    this.drawerInputEl.type = 'text';
+    this.drawerInputEl.className = 'll-drawer-input';
+    this.drawerInputEl.placeholder = 'Search original song title or artist on LRCLIB...';
+    this.drawerInputEl.addEventListener('keydown', (e) => {
+      // Prevent YouTube keyboard shortcuts (Space, K, J, L, F) while typing inside Shadow DOM
+      e.stopPropagation();
+    });
+
+    const searchBtn = document.createElement('button');
+    searchBtn.type = 'submit';
+    searchBtn.className = 'll-btn-primary';
+    searchBtn.textContent = 'Search';
+
+    const closeDrawerBtn = document.createElement('button');
+    closeDrawerBtn.type = 'button';
+    closeDrawerBtn.className = 'll-btn-secondary';
+    closeDrawerBtn.textContent = 'Close';
+    closeDrawerBtn.addEventListener('click', () => {
+      this.toggleMatchDrawer(false);
+    });
+
+    searchRow.append(this.drawerInputEl, searchBtn, closeDrawerBtn);
+
+    this.drawerListEl = document.createElement('div');
+    this.drawerListEl.className = 'll-match-list';
+
+    this.drawerEl.append(searchRow, this.drawerListEl);
 
     // Body (scrollable karaoke list)
     this.bodyEl = document.createElement('div');
@@ -742,6 +1047,7 @@ export class ShadowLyricsOverlay {
       this.headerEl,
       this.exportMenuEl,
       this.toolbarEl,
+      this.drawerEl,
       this.bodyEl,
       this.collapsedEl,
       this.footerEl
@@ -754,6 +1060,152 @@ export class ShadowLyricsOverlay {
         this.exportMenuEl.classList.add('ll-hidden');
       }
     });
+  }
+
+  private toggleMatchDrawer(open: boolean): void {
+    this.matchDrawerOpen = open;
+    this.matchesBtn.dataset.active = String(open);
+    this.drawerEl.classList.toggle('ll-hidden', !open);
+    if (open) {
+      if (!this.drawerInputEl.value && this.state.searchQueryHint) {
+        this.drawerInputEl.value = this.state.searchQueryHint;
+      }
+      this.lastDrawerSignature = '';
+      this.renderMatchDrawer();
+      window.setTimeout(() => this.drawerInputEl.focus(), 20);
+    }
+  }
+
+  private async runManualDrawerSearch(): Promise<void> {
+    const q = this.drawerInputEl.value.trim();
+    if (!q || !this.callbacks.onManualSearchLrclib) return;
+    this.isSearchingManual = true;
+    this.lastDrawerSignature = '';
+    this.renderMatchDrawer();
+    try {
+      const results = await this.callbacks.onManualSearchLrclib(q);
+      this.manualCandidates = results;
+    } catch {
+      this.manualCandidates = [];
+    } finally {
+      this.isSearchingManual = false;
+      this.lastDrawerSignature = '';
+      this.renderMatchDrawer();
+    }
+  }
+
+  private renderMatchDrawer(): void {
+    if (!this.matchDrawerOpen) return;
+    const list = this.manualCandidates ?? this.state.candidates ?? [];
+    const currentId = this.state.track?.lrclibId;
+    const sig = `${this.isSearchingManual}:${currentId ?? ''}:${list.map((c) => c.id).join(',')}`;
+    if (sig === this.lastDrawerSignature) return;
+    this.lastDrawerSignature = sig;
+
+    this.drawerListEl.textContent = '';
+
+    if (this.isSearchingManual) {
+      const msg = document.createElement('div');
+      msg.className = 'll-match-preview';
+      msg.style.padding = '8px 4px';
+      msg.style.color = '#FBBF24';
+      msg.textContent = 'Searching LRCLIB for matching versions...';
+      this.drawerListEl.appendChild(msg);
+      return;
+    }
+
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'll-match-preview';
+      empty.style.padding = '8px 4px';
+      empty.textContent = 'Type the original song title (e.g. Chinese / Japanese / Korean title) and press Search.';
+      this.drawerListEl.appendChild(empty);
+      return;
+    }
+
+    for (const cand of list) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'll-match-item';
+      if (currentId && cand.id === currentId) {
+        btn.dataset.current = 'true';
+      }
+
+      const top = document.createElement('div');
+      top.className = 'll-match-top';
+
+      const title = document.createElement('span');
+      title.className = 'll-match-title';
+      title.textContent = cand.artistName
+        ? `${cand.trackName} — ${cand.artistName}`
+        : cand.trackName;
+
+      const meta = document.createElement('span');
+      meta.className = 'll-match-meta';
+      const metaChunks: string[] = [];
+      if (cand.duration && cand.duration > 0) {
+        metaChunks.push(formatTimestamp(cand.duration * 1000));
+      }
+      if (typeof cand.durationDeltaSec === 'number') {
+        metaChunks.push(`Δ${cand.durationDeltaSec}s`);
+      }
+      const isSynced = cand.isSynced ?? Boolean(cand.syncedLyrics);
+      if (isSynced) {
+        meta.classList.add('ll-match-meta-synced');
+      }
+      metaChunks.push(isSynced ? 'Synced' : 'Plain');
+      meta.textContent = metaChunks.join(' · ');
+
+      top.append(title, meta);
+      btn.appendChild(top);
+
+      if (cand.previewLine) {
+        const preview = document.createElement('div');
+        preview.className = 'll-match-preview';
+        preview.textContent = cand.previewLine;
+        btn.appendChild(preview);
+      }
+
+      btn.addEventListener('click', () => {
+        this.toggleMatchDrawer(false);
+        this.callbacks.onSelectCandidate?.(cand);
+      });
+
+      this.drawerListEl.appendChild(btn);
+    }
+  }
+
+  private showSyncFeedback(text: string): void {
+    this.syncFeedbackText = text;
+    if (this.syncFeedbackTimer) window.clearTimeout(this.syncFeedbackTimer);
+    this.syncFeedbackTimer = window.setTimeout(() => {
+      this.syncFeedbackText = '';
+      this.renderFooter();
+    }, 3200);
+    this.renderFooter();
+  }
+
+  private renderFooter(): void {
+    const { mode, currentTimeMs, lines } = this.state;
+    this.footerEl.textContent = '';
+    const leftHint = document.createElement('span');
+    if (this.syncFeedbackText) {
+      leftHint.className = 'll-footer-status';
+      leftHint.textContent = this.syncFeedbackText;
+    } else {
+      leftHint.textContent =
+        mode === 'lrc'
+          ? 'Click line to seek · Hover row for Sync here · Drag header'
+          : 'Real-time 16 kHz PCM transcription · Drag header to move';
+    }
+    const rightHint = document.createElement('span');
+    rightHint.style.fontFamily = '"JetBrains Mono", ui-monospace, monospace';
+    rightHint.style.fontVariantNumeric = 'tabular-nums';
+    rightHint.textContent =
+      mode === 'lrc'
+        ? `${formatTimestamp(currentTimeMs)} · ${lines.length} lines`
+        : `${lines.length} lines captured`;
+    this.footerEl.append(leftHint, rightHint);
   }
 
   private makeToggleBtn(label: string, onClick: () => void): HTMLButtonElement {
@@ -836,9 +1288,27 @@ export class ShadowLyricsOverlay {
   }
 
   update(nextState: OverlayState): void {
+    const prevVideoId = this.state.track?.videoId;
     this.state = nextState;
-    const { prefs, mode, track, lines, currentTimeMs, interimText, liveStatus, isLoading, loadingLabel, error } =
-      nextState;
+    const {
+      prefs,
+      mode,
+      track,
+      lines,
+      currentTimeMs,
+      interimText,
+      liveStatus,
+      isLoading,
+      loadingLabel,
+      error,
+      candidates,
+    } = nextState;
+
+    // Reset manual search results if user switched songs
+    if (track?.videoId && prevVideoId && track.videoId !== prevVideoId) {
+      this.manualCandidates = null;
+      this.drawerInputEl.value = nextState.searchQueryHint || '';
+    }
 
     // Position via compositor-only translate3d
     if (!this.isDragging) {
@@ -864,10 +1334,22 @@ export class ShadowLyricsOverlay {
     }
     this.metaEl.textContent = metaParts.join(' · ');
 
+    // Matches & Refresh header button visibility
+    const showMatchTools =
+      mode === 'lrc' &&
+      Boolean(this.callbacks.onSelectCandidate || this.callbacks.onManualSearchLrclib);
+    this.matchesBtn.classList.toggle('ll-hidden', !showMatchTools);
+    const candCount = (this.manualCandidates ?? candidates ?? []).length;
+    this.matchesBtn.textContent = candCount > 0 ? `Matches (${candCount})` : 'Matches';
+    this.matchesBtn.dataset.active = String(this.matchDrawerOpen);
+
+    this.refreshBtn.classList.toggle('ll-hidden', mode !== 'lrc' || !this.callbacks.onRefreshSong);
+
     // Collapse state
     this.containerEl.classList.toggle('ll-collapsed', prefs.collapsed);
     this.collapseBtn.textContent = prefs.collapsed ? 'Expand' : 'Collapse';
     this.toolbarEl.classList.toggle('ll-hidden', prefs.collapsed);
+    this.drawerEl.classList.toggle('ll-hidden', prefs.collapsed || !this.matchDrawerOpen);
     this.bodyEl.classList.toggle('ll-hidden', prefs.collapsed);
     this.footerEl.classList.toggle('ll-hidden', prefs.collapsed);
     this.collapsedEl.classList.toggle('ll-hidden', !prefs.collapsed);
@@ -899,21 +1381,11 @@ export class ShadowLyricsOverlay {
       return;
     }
 
-    // Footer metadata
-    this.footerEl.textContent = '';
-    const leftHint = document.createElement('span');
-    leftHint.textContent =
-      mode === 'lrc'
-        ? 'Click any line to seek · Drag header to move'
-        : 'Real-time 16 kHz PCM transcription · Drag header to move';
-    const rightHint = document.createElement('span');
-    rightHint.style.fontFamily = '"JetBrains Mono", ui-monospace, monospace';
-    rightHint.style.fontVariantNumeric = 'tabular-nums';
-    rightHint.textContent =
-      mode === 'lrc'
-        ? `${formatTimestamp(currentTimeMs)} · ${lines.length} lines`
-        : `${lines.length} lines captured`;
-    this.footerEl.append(leftHint, rightHint);
+    if (this.matchDrawerOpen) {
+      this.renderMatchDrawer();
+    }
+
+    this.renderFooter();
 
     // Loading / Error / Empty states
     if (isLoading && lines.length === 0) {
@@ -936,13 +1408,49 @@ export class ShadowLyricsOverlay {
       return;
     }
 
-    if (error && lines.length === 0) {
-      this.lastLinesSignature = `error:${error}`;
+    if ((error || nextState.noNativeMatchReason) && lines.length === 0) {
+      const reasonText = nextState.noNativeMatchReason || error || '';
+      const errSig = `error:${reasonText}:${Boolean(this.callbacks.onStartLiveMode)}:${candCount}`;
+      if (this.lastLinesSignature === errSig) return;
+      this.lastLinesSignature = errSig;
       this.bodyEl.textContent = '';
-      const errBox = document.createElement('div');
-      errBox.className = 'll-error';
-      errBox.textContent = error;
-      this.bodyEl.appendChild(errBox);
+
+      const box = document.createElement('div');
+      box.className = nextState.noNativeMatchReason ? 'll-empty' : 'll-error';
+      const msg = document.createElement('div');
+      msg.textContent = reasonText;
+      box.appendChild(msg);
+
+      const actions = document.createElement('div');
+      actions.className = 'll-empty-actions';
+
+      if (this.callbacks.onStartLiveMode) {
+        const liveBtn = document.createElement('button');
+        liveBtn.type = 'button';
+        liveBtn.className = 'll-btn-primary';
+        liveBtn.textContent = 'Start Live Listening';
+        liveBtn.addEventListener('click', () => {
+          this.callbacks.onStartLiveMode?.();
+        });
+        actions.appendChild(liveBtn);
+      }
+
+      if (this.callbacks.onManualSearchLrclib || this.callbacks.onSelectCandidate) {
+        const searchBtn = document.createElement('button');
+        searchBtn.type = 'button';
+        searchBtn.className = 'll-btn-secondary';
+        searchBtn.textContent =
+          candCount > 0 ? `Browse Matches (${candCount})` : 'Search LRCLIB Manually';
+        searchBtn.addEventListener('click', () => {
+          this.toggleMatchDrawer(true);
+        });
+        actions.appendChild(searchBtn);
+      }
+
+      if (actions.childElementCount > 0) {
+        box.appendChild(actions);
+      }
+      this.bodyEl.appendChild(box);
       return;
     }
 
@@ -961,24 +1469,33 @@ export class ShadowLyricsOverlay {
           : 'Select a sample track or search LRCLIB to load synced multilingual lyrics.');
       empty.appendChild(msg);
 
+      const actions = document.createElement('div');
+      actions.className = 'll-empty-actions';
+
       if (nextState.emptyActionLabel && this.callbacks.onLoadCurrentSong) {
         const btn = document.createElement('button');
         btn.type = 'button';
+        btn.className = 'll-btn-primary';
         btn.textContent = nextState.emptyActionLabel;
-        btn.style.marginTop = '12px';
-        btn.style.padding = '7px 14px';
-        btn.style.borderRadius = '8px';
-        btn.style.border = 'none';
-        btn.style.background = '#F59E0B';
-        btn.style.color = '#0B0D11';
-        btn.style.fontFamily = 'inherit';
-        btn.style.fontSize = '12px';
-        btn.style.fontWeight = '600';
-        btn.style.cursor = 'pointer';
         btn.addEventListener('click', () => {
           this.callbacks.onLoadCurrentSong?.();
         });
-        empty.appendChild(btn);
+        actions.appendChild(btn);
+      }
+
+      if (mode === 'lrc' && this.callbacks.onManualSearchLrclib) {
+        const manualBtn = document.createElement('button');
+        manualBtn.type = 'button';
+        manualBtn.className = 'll-btn-secondary';
+        manualBtn.textContent = 'Search Manually';
+        manualBtn.addEventListener('click', () => {
+          this.toggleMatchDrawer(true);
+        });
+        actions.appendChild(manualBtn);
+      }
+
+      if (actions.childElementCount > 0) {
+        empty.appendChild(actions);
       }
 
       this.bodyEl.appendChild(empty);
@@ -988,6 +1505,7 @@ export class ShadowLyricsOverlay {
     // Check if full line list DOM needs rebuild or only active highlight update
     const signature = [
       mode,
+      track?.isTimingEstimated ? 'est' : 'synced',
       isLoading ? `busy:${loadingLabel ?? ''}` : 'idle',
       error ? `err:${error}` : 'ok',
       prefs.showOriginal,
@@ -1071,18 +1589,12 @@ export class ShadowLyricsOverlay {
     busyLabel?: string,
     errorBanner?: string
   ): void {
-    const { prefs, mode } = this.state;
+    const { prefs, mode, track } = this.state;
     this.bodyEl.textContent = '';
 
     if (busyLabel) {
       const banner = document.createElement('div');
-      banner.style.fontSize = '12px';
-      banner.style.color = '#FBBF24';
-      banner.style.padding = '7px 10px';
-      banner.style.marginBottom = '10px';
-      banner.style.borderRadius = '8px';
-      banner.style.background = 'rgba(245, 158, 11, 0.1)';
-      banner.style.border = '1px solid rgba(245, 158, 11, 0.25)';
+      banner.className = 'll-notice-banner';
       banner.textContent = busyLabel;
       this.bodyEl.appendChild(banner);
     } else if (errorBanner) {
@@ -1097,6 +1609,34 @@ export class ShadowLyricsOverlay {
       banner.style.lineHeight = '1.45';
       banner.textContent = errorBanner;
       this.bodyEl.appendChild(banner);
+    } else if (mode === 'lrc' && track?.isTimingEstimated) {
+      const est = document.createElement('div');
+      est.className = 'll-notice-banner';
+      est.style.display = 'flex';
+      est.style.alignItems = 'center';
+      est.style.justifyContent = 'space-between';
+      est.style.gap = '10px';
+
+      const estText = document.createElement('span');
+      estText.textContent =
+        'Plain native lyrics (no timestamps on LRCLIB) · Hover any line and click "Sync here", or use Live Listening.';
+      est.appendChild(estText);
+
+      if (this.callbacks.onStartLiveMode) {
+        const liveBtn = document.createElement('button');
+        liveBtn.type = 'button';
+        liveBtn.className = 'll-btn-primary';
+        liveBtn.style.height = '26px';
+        liveBtn.style.fontSize = '11px';
+        liveBtn.style.padding = '0 9px';
+        liveBtn.textContent = 'Live Listen';
+        liveBtn.addEventListener('click', () => {
+          this.callbacks.onStartLiveMode?.();
+        });
+        est.appendChild(liveBtn);
+      }
+
+      this.bodyEl.appendChild(est);
     }
 
     lines.forEach((line, idx) => {
@@ -1106,9 +1646,11 @@ export class ShadowLyricsOverlay {
 
       if (mode === 'lrc' && this.callbacks.onSeekToMs) {
         row.classList.add('ll-clickable');
-        row.title = `Seek to ${formatTimestamp(line.startTimeMs)}`;
+        row.title = `Click to seek video to this line`;
         row.addEventListener('click', () => {
-          this.callbacks.onSeekToMs?.(line.startTimeMs);
+          // Account for the song's calibrated timing offset so seeking lands on the real vocal moment
+          const targetPlayerMs = Math.max(0, line.startTimeMs - this.state.prefs.offsetMs);
+          this.callbacks.onSeekToMs?.(targetPlayerMs);
         });
       }
 
@@ -1135,10 +1677,34 @@ export class ShadowLyricsOverlay {
         head.appendChild(orig);
       }
 
+      const rightCluster = document.createElement('div');
+      rightCluster.className = 'll-line-right';
+
+      if (mode === 'lrc') {
+        const syncBtn = document.createElement('button');
+        syncBtn.type = 'button';
+        syncBtn.className = 'll-sync-btn';
+        syncBtn.textContent = 'Sync here';
+        syncBtn.title = 'Lock this lyric line to the exact current playback time';
+        syncBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const lockedOffsetMs = Math.round(line.startTimeMs - this.state.currentTimeMs);
+          this.callbacks.onUpdatePrefs({ offsetMs: lockedOffsetMs });
+          const sec = lockedOffsetMs / 1000;
+          const formatted = `${sec > 0 ? '+' : ''}${sec.toFixed(1)}s`;
+          this.showSyncFeedback(
+            `Synced to ${formatTimestamp(this.state.currentTimeMs)} · offset ${formatted} saved`
+          );
+        });
+        rightCluster.appendChild(syncBtn);
+      }
+
       const ts = document.createElement('span');
       ts.className = 'll-time-seek';
       ts.textContent = formatTimestamp(line.startTimeMs);
-      head.appendChild(ts);
+      rightCluster.appendChild(ts);
+
+      head.appendChild(rightCluster);
       row.appendChild(head);
 
       if (prefs.showPronunciation && line.pronunciation) {
@@ -1186,7 +1752,9 @@ export class ShadowLyricsOverlay {
       return;
     }
     if (activeIndex < 0) return;
-    const activeEl = this.bodyEl.querySelector<HTMLDivElement>(`.ll-line[data-index="${activeIndex}"]`);
+    const activeEl = this.bodyEl.querySelector<HTMLDivElement>(
+      `.ll-line[data-index="${activeIndex}"]`
+    );
     if (!activeEl) return;
     const targetTop = activeEl.offsetTop - this.bodyEl.clientHeight * 0.36;
     this.bodyEl.scrollTo({
@@ -1200,6 +1768,7 @@ export class ShadowLyricsOverlay {
   }
 
   destroy(): void {
+    if (this.syncFeedbackTimer) window.clearTimeout(this.syncFeedbackTimer);
     this.hostEl.remove();
   }
 }

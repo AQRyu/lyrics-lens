@@ -19,11 +19,17 @@ import {
   parseLrc,
   parsePlainLyricsToTimedLines,
 } from './shared/lrcParser.ts';
-import { buildInstantPronunciationMap } from './shared/localPronunciation.ts';
+import {
+  buildInstantPronunciationMap,
+  ensureReliablePronunciation,
+  isChineseLyrics,
+} from './shared/localPronunciation.ts';
+import { isStaleNonNativeCachedTrack } from './shared/lrcMatcher.ts';
 import {
   annotateLyricsBatchStream,
   fetchYouTubeOembed,
   lookupLrclibTrack,
+  searchLrclib,
 } from './services/apiClient.ts';
 import {
   clearAllCachedTracks,
@@ -83,6 +89,7 @@ export default function App() {
   const [currentParsedLines, setCurrentParsedLines] = useState<LrcLine[]>([]);
   const [currentVideoId, setCurrentVideoId] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [noNativeMatchReason, setNoNativeMatchReason] = useState<string | undefined>(undefined);
   const [cachedTracks, setCachedTracks] = useState<AnnotatedTrack[]>(() => listCachedTracks());
 
   // Mode B: Live Audio Transcription
@@ -205,6 +212,9 @@ export default function App() {
       targetLanguage: string;
       model?: string;
       forceRefresh?: boolean;
+      lrclibId?: number;
+      durationSec?: number;
+      isTimingEstimated?: boolean;
     }) => {
       if (params.lines.length === 0) {
         setErrorMessage('No lyric lines found to annotate.');
@@ -220,10 +230,11 @@ export default function App() {
 
       setCurrentParsedLines(params.lines);
       setErrorMessage(null);
+      setNoNativeMatchReason(undefined);
 
       if (!params.forceRefresh) {
         const cached = getCachedTrack(params.videoId, params.targetLanguage);
-        if (cached) {
+        if (cached && !isStaleNonNativeCachedTrack(cached, params.title)) {
           setActiveTrack(cached);
           setWasFromCache(true);
           setIsAnnotating(false);
@@ -242,6 +253,7 @@ export default function App() {
       // Immediately show raw timestamped lyrics + instant local tone-marked Pinyin for Chinese tracks
       const uniqueCount = new Set(params.lines.map((l) => l.original.trim()).filter(Boolean)).size;
       const instantPron = buildInstantPronunciationMap(params.lines);
+      const chineseTrack = isChineseLyrics(params.lines);
       setActiveTrack({
         cacheKey: buildCacheKey(params.videoId, params.targetLanguage),
         videoId: params.videoId,
@@ -251,6 +263,9 @@ export default function App() {
         detectedLanguage: instantPron.detectedLanguage,
         pronunciationSystem: instantPron.pronunciationSystem,
         targetLanguage: params.targetLanguage,
+        lrclibId: params.lrclibId,
+        durationSec: params.durationSec,
+        isTimingEstimated: params.isTimingEstimated,
         cachedAt: Date.now(),
         lines: params.lines.map((line, idx) => ({
           id: `${params.videoId}-raw-${idx}`,
@@ -295,17 +310,28 @@ export default function App() {
           title: params.title,
           artist: params.artist,
           source: 'lrc',
-          detectedLanguage: response.detectedLanguage || instantPron.detectedLanguage,
-          pronunciationSystem: response.pronunciationSystem || instantPron.pronunciationSystem,
+          detectedLanguage: chineseTrack
+            ? 'Mandarin Chinese'
+            : response.detectedLanguage || instantPron.detectedLanguage,
+          pronunciationSystem: chineseTrack
+            ? 'Tone-marked Pinyin'
+            : response.pronunciationSystem || instantPron.pronunciationSystem,
           targetLanguage: params.targetLanguage,
           usedModel: response.usedModel,
           offsetMs: prefs.offsetMs,
+          lrclibId: params.lrclibId,
+          durationSec: params.durationSec,
+          isTimingEstimated: params.isTimingEstimated,
           cachedAt: Date.now(),
           lines: response.lines.map((line, index) => ({
             id: `${params.videoId}-${index}-${line.startTimeMs}`,
             startTimeMs: line.startTimeMs,
             original: line.original,
-            pronunciation: line.pronunciation?.trim() || instantPron.byIndex[index] || '',
+            pronunciation: ensureReliablePronunciation(
+              line.original,
+              line.pronunciation,
+              instantPron.byIndex[index]
+            ),
             translation: line.translation,
             isFinal: true,
           })),
@@ -328,7 +354,7 @@ export default function App() {
         }
       }
     },
-    [prefs.modelPreference]
+    [prefs.modelPreference, prefs.offsetMs]
   );
 
   // Helper to process a matched LRCLIB record (synced LRC or plain lyrics fallback)
@@ -337,8 +363,17 @@ export default function App() {
       track: LrclibTrack,
       cacheVideoId: string,
       targetLanguage: string,
-      resolvedNote?: string
+      resolvedNote?: string,
+      options?: { forceRefresh?: boolean }
     ) => {
+      if (options?.forceRefresh) {
+        setPrefs((prev) => {
+          const next = { ...prev, offsetMs: 0 };
+          saveOverlayPreferences(next);
+          return next;
+        });
+      }
+
       if (track.syncedLyrics) {
         const parsed = parseLrc(track.syncedLyrics);
         await runBatchAnnotation({
@@ -347,6 +382,10 @@ export default function App() {
           artist: track.artistName,
           lines: parsed,
           targetLanguage,
+          forceRefresh: options?.forceRefresh,
+          lrclibId: track.id,
+          durationSec: track.duration,
+          isTimingEstimated: false,
         });
         if (resolvedNote) notify(resolvedNote);
         return;
@@ -362,11 +401,15 @@ export default function App() {
           artist: track.artistName,
           lines: timed,
           targetLanguage,
+          forceRefresh: options?.forceRefresh,
+          lrclibId: track.id,
+          durationSec: track.duration,
+          isTimingEstimated: true,
         });
         notify(
           resolvedNote
             ? `${resolvedNote} · Using estimated line timing (LRCLIB has plain lyrics only)`
-            : 'Loaded plain lyrics from LRCLIB with estimated pacing — use -0.5s / +0.5s or click lines to sync'
+            : 'Loaded plain lyrics from LRCLIB with estimated pacing — hover a line and click Sync here'
         );
         return;
       }
@@ -388,10 +431,11 @@ export default function App() {
 
       if (!options?.forceFetch) {
         const cached = getCachedTrack(canonicalId, targetLang);
-        if (cached) {
+        if (cached && !isStaleNonNativeCachedTrack(cached, title)) {
           setActiveTrack(cached);
           setWasFromCache(true);
           setErrorMessage(null);
+          setNoNativeMatchReason(undefined);
           setCurrentParsedLines(
             cached.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
           );
@@ -407,8 +451,9 @@ export default function App() {
 
       setIsSearchingLrc(true);
       setErrorMessage(null);
+      setNoNativeMatchReason(undefined);
       setLrcResults([]);
-      setLoadingLabel('Resolving song title & fetching lyrics...');
+      setLoadingLabel('Resolving native song title & matching duration...');
 
       try {
         let resolvedTitle = title;
@@ -428,7 +473,7 @@ export default function App() {
         }
 
         const cleaned = cleanVideoTitle(resolvedTitle || videoId);
-        const { match, candidates, resolvedMeta } = await lookupLrclibTrack({
+        const { match, candidates, resolvedMeta, noNativeSyncedReason } = await lookupLrclibTrack({
           trackName: cleaned.title || resolvedTitle || videoId,
           artistName: cleaned.artist || undefined,
           query: cleaned.query,
@@ -449,12 +494,14 @@ export default function App() {
             targetLang,
             resolvedMeta
               ? `Resolved to "${resolvedMeta.originalTitle}" by ${resolvedMeta.originalArtist}`
-              : undefined
+              : undefined,
+            { forceRefresh: Boolean(options?.forceFetch) }
           );
         } else {
           setActiveTrack(null);
-          setErrorMessage(
-            'Could not find lyrics on LRCLIB for this video. Edit the title manually, paste .lrc lines, or switch to Live Audio.'
+          setNoNativeMatchReason(
+            noNativeSyncedReason ||
+              'No native-language synced LRC found on LRCLIB for this video. Start Live Listening or open Matches to search manually.'
           );
         }
       } catch (err) {
@@ -773,7 +820,10 @@ export default function App() {
     (track: LrclibTrack) => {
       const cacheId = activeYouTube ? `yt:${activeYouTube.videoId}` : `lrclib:${track.id}`;
       setCurrentVideoId(cacheId);
-      void applyLrclibMatch(track, cacheId, prefs.targetLanguage);
+      setNoNativeMatchReason(undefined);
+      void applyLrclibMatch(track, cacheId, prefs.targetLanguage, undefined, {
+        forceRefresh: true,
+      });
     },
     [activeYouTube, applyLrclibMatch, prefs.targetLanguage]
   );
@@ -931,12 +981,15 @@ export default function App() {
       loadingLabel: loadingLabel || (isSearchingLrc ? 'Searching LRCLIB...' : undefined),
       error: mode === 'live' ? liveState.error : errorMessage,
       isSavedFromCache: mode === 'lrc' && wasFromCache,
+      candidates: lrcResults,
+      searchQueryHint: titleInput || activeYouTube?.title || activeSample?.title || '',
+      noNativeMatchReason: mode === 'lrc' ? noNativeMatchReason : undefined,
       emptyPrompt:
-        mode === 'lrc' && activeYouTube && !activeTrack
+        mode === 'lrc' && activeYouTube && !activeTrack && !noNativeMatchReason
           ? `No saved lyrics yet for "${activeYouTube.title || activeYouTube.videoId}".`
           : undefined,
       emptyActionLabel:
-        mode === 'lrc' && activeYouTube && !activeTrack
+        mode === 'lrc' && activeYouTube && !activeTrack && !noNativeMatchReason
           ? 'Load & Save Lyrics for This Song'
           : undefined,
       prefs,
@@ -951,6 +1004,10 @@ export default function App() {
       liveState.error,
       errorMessage,
       wasFromCache,
+      lrcResults,
+      titleInput,
+      activeSample,
+      noNativeMatchReason,
       activeYouTube,
       activeTrack,
       isAnnotating,
@@ -976,6 +1033,36 @@ export default function App() {
                 { forceFetch: true }
               )
           : undefined,
+      onRefreshSong:
+        mode === 'lrc' && activeYouTube
+          ? () =>
+              void fetchLyricsForYouTubeSong(
+                activeYouTube.videoId,
+                activeYouTube.title,
+                prefs.targetLanguage,
+                { forceFetch: true }
+              )
+          : mode === 'lrc' && currentParsedLines.length > 0
+            ? () =>
+                void runBatchAnnotation({
+                  videoId: currentVideoId,
+                  title: activeTrack?.title || titleInput,
+                  artist: activeTrack?.artist || artistInput,
+                  lines: currentParsedLines,
+                  targetLanguage: prefs.targetLanguage,
+                  forceRefresh: true,
+                })
+            : undefined,
+      onSelectCandidate: handleSelectLrclibTrack,
+      onManualSearchLrclib: async (query: string) => {
+        const results = await searchLrclib(
+          query,
+          durationMs > 0 ? Math.round(durationMs / 1000) : undefined
+        );
+        setLrcResults(results);
+        return results;
+      },
+      onStartLiveMode: () => void handleStartLive(),
       onCopySuccess: notify,
       onClose: () => setOverlayVisible(false),
     }),
@@ -987,6 +1074,15 @@ export default function App() {
       activeYouTube,
       fetchLyricsForYouTubeSong,
       prefs.targetLanguage,
+      currentParsedLines,
+      runBatchAnnotation,
+      currentVideoId,
+      activeTrack,
+      titleInput,
+      artistInput,
+      handleSelectLrclibTrack,
+      durationMs,
+      handleStartLive,
       notify,
     ]
   );

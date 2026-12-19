@@ -34,6 +34,7 @@ export async function lookupLrclibTrack(params: {
   match: LrclibTrack | null;
   candidates: LrclibTrack[];
   resolvedMeta?: { originalTitle: string; originalArtist: string; matchedQuery: string } | null;
+  noNativeSyncedReason?: string;
 }> {
   const qs = new URLSearchParams();
   if (params.trackName) qs.set('track_name', params.trackName);
@@ -51,8 +52,9 @@ export async function lookupLrclibTrack(params: {
   return data;
 }
 
-export async function searchLrclib(query: string): Promise<LrclibTrack[]> {
+export async function searchLrclib(query: string, duration?: number): Promise<LrclibTrack[]> {
   const qs = new URLSearchParams({ q: query });
+  if (duration && duration > 0) qs.set('duration', String(Math.round(duration)));
   const res = await fetch(`/api/lrclib/search?${qs.toString()}`);
   const data = await res.json();
   if (!res.ok) {

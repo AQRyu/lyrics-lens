@@ -1,4 +1,4 @@
-import { a as LIVE_TRANSCRIPTION_MODEL, i as LIVE_SESSION_ROLLOVER_MS, n as annotateSingleLineInExtension, o as GoogleGenAI, s as Modality } from "./chunks/geminiExtensionClient-mqfnw9I3.js";
+import { a as LIVE_SESSION_ROLLOVER_MS, c as Modality, n as annotateSingleLineInExtension, o as LIVE_TRANSCRIPTION_MODEL, s as GoogleGenAI } from "./chunks/geminiExtensionClient-Ck0h1RUY.js";
 // extension/offscreen.ts
 var mediaStream = null;
 var audioContext = null;

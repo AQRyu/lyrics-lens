@@ -2,6 +2,7 @@ import type { LrcLine } from '../src/shared/types.ts';
 import {
   annotateBatchInExtension,
   fetchLrclibInExtension,
+  searchLrclibManualInExtension,
 } from './geminiExtensionClient.ts';
 import { getExtensionApiKey } from './storage.ts';
 
@@ -47,7 +48,7 @@ async function ensureContentScriptInjected(tabId: number): Promise<void> {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handleAsync = async () => {
     switch (message?.type) {
       case 'LYRICLENS_START_LIVE': {
@@ -56,7 +57,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           throw new Error('Save your Gemini API key in the LyricLens popup first.');
         }
 
-        const tabId = await resolveTargetTabId(message.tabId);
+        const tabId = await resolveTargetTabId(message.tabId ?? sender.tab?.id);
         await ensureContentScriptInjected(tabId);
         await ensureOffscreenDocument();
 
@@ -115,9 +116,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           duration: message.duration,
           query: message.query,
           rawTitle: message.rawTitle,
+          descriptionText: message.descriptionText,
           apiKey: apiKey || undefined,
         });
         return { ok: true, ...result };
+      }
+
+      case 'LYRICLENS_SEARCH_LRC_MANUAL': {
+        const results = await searchLrclibManualInExtension({
+          query: String(message.query || ''),
+          duration: typeof message.duration === 'number' ? message.duration : undefined,
+        });
+        return { ok: true, results };
       }
 
       case 'LYRICLENS_ANNOTATE_BATCH': {

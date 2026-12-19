@@ -45,6 +45,9 @@ export interface AnnotatedTrack {
   targetLanguage: string;
   usedModel?: string;
   offsetMs?: number;
+  lrclibId?: number;
+  durationSec?: number;
+  isTimingEstimated?: boolean;
   lines: AnnotatedLine[];
   cachedAt: number;
 }
@@ -58,6 +61,12 @@ export interface LrclibTrack {
   instrumental?: boolean;
   plainLyrics?: string | null;
   syncedLyrics?: string | null;
+  /** Client/server computed ranking metadata for Match Switcher UI */
+  isSynced?: boolean;
+  hasNativeScript?: boolean;
+  durationDeltaSec?: number;
+  previewLine?: string;
+  score?: number;
 }
 
 export interface OverlayPreferences {
