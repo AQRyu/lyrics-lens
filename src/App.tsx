@@ -883,8 +883,8 @@ export default function App() {
               ...prev,
               videoId: info.videoId,
               url: `https://www.youtube.com/watch?v=${info.videoId}`,
-              title: info.title || prev.title,
-              authorName: info.author || prev.authorName,
+              title: info.title || '',
+              authorName: info.author || '',
             }
           : prev
       );

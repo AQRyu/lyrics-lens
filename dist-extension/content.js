@@ -27004,10 +27004,13 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     const matches = text.match(/[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/g);
     return matches ? matches.length : 0;
   }
+  var DESC_FOREIGN_SONG_CUE_REGEX = /(?:vietsub|engsub|thaisub|indosub|pinyin|romaji|romanized|tên\s*gốc|bài\s*hát\s*gốc|nguyên\s*khúc|原唱|原曲|歌名|曲名|中文歌名|nhạc\s*trung|nhạc\s*hoa|nhạc\s*nhật|nhạc\s*hàn)/i;
   function isSubtitledForeignUpload(rawTitle, descriptionText = "") {
     if (SUBTITLED_UPLOAD_REGEX.test(rawTitle)) return true;
     if (hasNativeAsianScript(rawTitle)) return true;
-    if (descriptionText && hasNativeAsianScript(descriptionText)) return true;
+    if (descriptionText && hasNativeAsianScript(descriptionText) && DESC_FOREIGN_SONG_CUE_REGEX.test(descriptionText)) {
+      return true;
+    }
     return false;
   }
   function isStaleNonNativeCachedTrack(track, rawTitle, descriptionText = "") {
@@ -27154,7 +27157,16 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       } catch {
         return `url:${window.location.href}`;
       }
-    }, extractPageVideoTitle = function() {
+    }, isYouTubeWatchMetadataFresh = function(expectedVideoId) {
+      if (!expectedVideoId) return true;
+      const watchMeta = document.querySelector("ytd-watch-metadata");
+      const metaVid = watchMeta?.getAttribute("video-id")?.trim();
+      if (metaVid) return metaVid === expectedVideoId;
+      const watchFlexy = document.querySelector("ytd-watch-flexy");
+      const flexyVid = watchFlexy?.getAttribute("video-id")?.trim();
+      if (flexyVid) return flexyVid === expectedVideoId;
+      return true;
+    }, extractPageVideoTitle = function(expectedYtVideoId) {
       const host = window.location.hostname;
       if (host.includes("open.spotify.com")) {
         const titleEl = document.querySelector(
@@ -27178,34 +27190,69 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         const a = artistEl?.textContent?.trim();
         if (t) return a ? `${t} - ${a}` : t;
       }
+      const ytId = expectedYtVideoId ?? getYouTubeVideoIdFromPage();
+      if (host.includes("youtube.com") && !host.includes("music.youtube")) {
+        if (isYouTubeWatchMetadataFresh(ytId)) {
+          const ytHeading2 = document.querySelector(
+            "ytd-watch-metadata h1 yt-formatted-string, h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string"
+          );
+          const headingText = ytHeading2?.textContent?.trim();
+          if (headingText) return headingText;
+        }
+        const playerTitleLink = document.querySelector(".ytp-title-link");
+        const playerTitleText = playerTitleLink?.textContent?.trim();
+        if (playerTitleText && (!ytId || !playerTitleLink?.href || playerTitleLink.href.includes(`v=${ytId}`))) {
+          return playerTitleText;
+        }
+        const docTitle = document.title.replace(/^\(\d+\)\s*/, "").replace(/\s*-\s*YouTube$/i, "").trim();
+        if (docTitle && (!ytId || !lastKnownYouTubeMeta.videoId || lastKnownYouTubeMeta.videoId === ytId || docTitle !== lastKnownYouTubeMeta.title)) {
+          return docTitle;
+        }
+        return "";
+      }
       const ytHeading = document.querySelector(
         "h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string, ytmusic-player-bar .title"
       );
       if (ytHeading?.textContent?.trim()) {
         return ytHeading.textContent.trim();
       }
-      return document.title.replace(/\s*-\s*YouTube$/i, "").trim();
-    }, extractPageDescriptionText = function() {
-      const parts = [];
-      const selectors = [
+      return document.title.replace(/^\(\d+\)\s*/, "").replace(/\s*-\s*YouTube$/i, "").trim();
+    }, extractPageDescriptionText = function(expectedYtVideoId) {
+      const host = window.location.hostname;
+      const isYouTube = host.includes("youtube.com");
+      const ytId = expectedYtVideoId ?? getYouTubeVideoIdFromPage();
+      if (isYouTube && !host.includes("music.youtube") && ytId && !isYouTubeWatchMetadataFresh(ytId)) {
+        return "";
+      }
+      const selectors = isYouTube ? [
+        "ytd-watch-metadata #description-inline-expander",
+        "ytd-watch-metadata ytd-text-inline-expander#description-inline-expander",
+        "ytd-watch-metadata #snippet-text",
+        "ytd-watch-metadata #attributed-snippet-text",
+        "ytd-watch-metadata #description",
         "#description-inline-expander",
-        "ytd-text-inline-expander#description-inline-expander",
+        "#meta-contents #description"
+      ] : [
+        "#description-inline-expander",
         "#snippet-text",
         "#attributed-snippet-text",
-        "ytd-watch-metadata #description",
         "#meta-contents #description"
       ];
       for (const sel of selectors) {
         const el = document.querySelector(sel);
-        const txt = el?.innerText?.trim() || el?.textContent?.trim();
+        const txt = (el?.innerText?.trim() || el?.textContent?.trim() || "").slice(0, 800);
         if (txt) {
-          parts.push(txt.slice(0, 800));
-          break;
+          if (isYouTube && ytId && lastKnownYouTubeMeta.videoId && lastKnownYouTubeMeta.videoId !== ytId && lastKnownYouTubeMeta.description && txt === lastKnownYouTubeMeta.description) {
+            return "";
+          }
+          return txt;
         }
       }
-      const metaDesc = document.querySelector('meta[name="description"]')?.content?.trim();
-      if (metaDesc) parts.push(metaDesc);
-      return parts.join("\n").trim();
+      if (!isYouTube) {
+        const metaDesc = document.querySelector('meta[name="description"]')?.content?.trim();
+        if (metaDesc) return metaDesc;
+      }
+      return "";
     }, findPrimaryVideoElement = function() {
       const videos = Array.from(document.querySelectorAll("video"));
       if (videos.length === 0) return null;
@@ -27320,6 +27367,32 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     let rafId = 0;
     let pipelineSeq = 0;
     let debugLogs = [];
+    let lastKnownYouTubeMeta = {
+      videoId: "",
+      title: "",
+      description: ""
+    };
+    async function waitForYouTubeMetadataReady(expectedYtVideoId, mySeq, maxWaitMs = 2400) {
+      if (!window.location.hostname.includes("youtube.com") || window.location.hostname.includes("music.youtube")) {
+        return;
+      }
+      const isSwitchingVideos = Boolean(lastKnownYouTubeMeta.videoId) && lastKnownYouTubeMeta.videoId !== expectedYtVideoId;
+      const startedAt = Date.now();
+      let freshSince = 0;
+      while (Date.now() - startedAt < maxWaitMs) {
+        if (mySeq !== pipelineSeq) return;
+        const metaFresh = isYouTubeWatchMetadataFresh(expectedYtVideoId);
+        const title = extractPageVideoTitle(expectedYtVideoId);
+        const desc = extractPageDescriptionText(expectedYtVideoId);
+        const titleReady = Boolean(title) && (!isSwitchingVideos || title !== lastKnownYouTubeMeta.title);
+        if (metaFresh && titleReady) {
+          if (!freshSince) freshSince = Date.now();
+          const descReady = !isSwitchingVideos || !lastKnownYouTubeMeta.description || Boolean(desc) && desc !== lastKnownYouTubeMeta.description || Date.now() - freshSince >= 550;
+          if (descReady) return;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 150));
+      }
+    }
     window.setInterval(() => {
       if (mode === "live" && (liveStatus === "listening" || liveStatus === "connecting")) {
         chrome.runtime.sendMessage({
@@ -27452,9 +27525,18 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     async function restoreSavedSongIfPresent(videoId) {
       const cached = await getCachedExtensionTrack(videoId, prefs.targetLanguage);
       if (!cached) return "miss";
-      const pageTitle = extractPageVideoTitle();
-      const descText = extractPageDescriptionText();
-      if (isStaleNonNativeCachedTrack(cached, pageTitle, descText)) {
+      const ytId = getYouTubeVideoIdFromPage();
+      const metaFresh = !ytId || isYouTubeWatchMetadataFresh(ytId);
+      const pageTitle = metaFresh ? extractPageVideoTitle(ytId) : "";
+      const descText = metaFresh ? extractPageDescriptionText(ytId) : "";
+      if (ytId && metaFresh && pageTitle) {
+        lastKnownYouTubeMeta = {
+          videoId: ytId,
+          title: pageTitle,
+          description: descText
+        };
+      }
+      if (pageTitle && isStaleNonNativeCachedTrack(cached, pageTitle, descText)) {
         return "stale";
       }
       const layers = await resolveLayersForSong(videoId, cached);
@@ -27568,15 +27650,26 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       const videoId = getCanonicalVideoId();
       const ytVideoId = getYouTubeVideoIdFromPage();
       currentCanonicalVideoId = videoId;
-      const rawTitle = manualTitle || extractPageVideoTitle();
-      const descriptionText = manualTitle ? "" : extractPageDescriptionText();
-      const parsedTitle = cleanVideoTitle(rawTitle);
-      const trackName = parsedTitle.title || rawTitle;
-      const artistName = manualArtist || parsedTitle.artist;
       if (!manualTitle && !options?.forceFetch) {
         const status = await restoreSavedSongIfPresent(videoId);
         if (status === "restored" || mySeq !== pipelineSeq) return;
       }
+      if (ytVideoId && !manualTitle) {
+        await waitForYouTubeMetadataReady(ytVideoId, mySeq);
+        if (mySeq !== pipelineSeq) return;
+      }
+      const rawTitle = manualTitle || extractPageVideoTitle(ytVideoId);
+      const descriptionText = manualTitle ? "" : extractPageDescriptionText(ytVideoId);
+      if (ytVideoId && !manualTitle && rawTitle) {
+        lastKnownYouTubeMeta = {
+          videoId: ytVideoId,
+          title: rawTitle,
+          description: descriptionText
+        };
+      }
+      const parsedTitle = cleanVideoTitle(rawTitle);
+      const trackName = parsedTitle.title || rawTitle;
+      const artistName = manualArtist || parsedTitle.artist;
       wasFromCache = false;
       isLoading = true;
       loadingLabel = `Finding native synced lyrics for "${trackName}"...`;

@@ -69,6 +69,11 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   let rafId = 0;
   let pipelineSeq = 0;
   let debugLogs: LiveDebugLogEntry[] = [];
+  let lastKnownYouTubeMeta: { videoId: string; title: string; description: string } = {
+    videoId: '',
+    title: '',
+    description: '',
+  };
 
   function pushDebugLog(
     stage: LiveDebugLogEntry['stage'],
@@ -134,7 +139,18 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     }
   }
 
-  function extractPageVideoTitle(): string {
+  function isYouTubeWatchMetadataFresh(expectedVideoId: string | null): boolean {
+    if (!expectedVideoId) return true;
+    const watchMeta = document.querySelector<HTMLElement>('ytd-watch-metadata');
+    const metaVid = watchMeta?.getAttribute('video-id')?.trim();
+    if (metaVid) return metaVid === expectedVideoId;
+    const watchFlexy = document.querySelector<HTMLElement>('ytd-watch-flexy');
+    const flexyVid = watchFlexy?.getAttribute('video-id')?.trim();
+    if (flexyVid) return flexyVid === expectedVideoId;
+    return true;
+  }
+
+  function extractPageVideoTitle(expectedYtVideoId?: string | null): string {
     const host = window.location.hostname;
     if (host.includes('open.spotify.com')) {
       const titleEl = document.querySelector<HTMLElement>(
@@ -158,38 +174,142 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       const a = artistEl?.textContent?.trim();
       if (t) return a ? `${t} - ${a}` : t;
     }
+    const ytId = expectedYtVideoId ?? getYouTubeVideoIdFromPage();
+    if (host.includes('youtube.com') && !host.includes('music.youtube')) {
+      if (isYouTubeWatchMetadataFresh(ytId)) {
+        const ytHeading = document.querySelector<HTMLElement>(
+          'ytd-watch-metadata h1 yt-formatted-string, h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string'
+        );
+        const headingText = ytHeading?.textContent?.trim();
+        if (headingText) return headingText;
+      }
+      // Fallback to player title link ONLY when its href matches the active videoId
+      const playerTitleLink = document.querySelector<HTMLAnchorElement>('.ytp-title-link');
+      const playerTitleText = playerTitleLink?.textContent?.trim();
+      if (
+        playerTitleText &&
+        (!ytId || !playerTitleLink?.href || playerTitleLink.href.includes(`v=${ytId}`))
+      ) {
+        return playerTitleText;
+      }
+      const docTitle = document.title
+        .replace(/^\(\d+\)\s*/, '')
+        .replace(/\s*-\s*YouTube$/i, '')
+        .trim();
+      if (
+        docTitle &&
+        (!ytId ||
+          !lastKnownYouTubeMeta.videoId ||
+          lastKnownYouTubeMeta.videoId === ytId ||
+          docTitle !== lastKnownYouTubeMeta.title)
+      ) {
+        return docTitle;
+      }
+      return '';
+    }
     const ytHeading = document.querySelector<HTMLElement>(
       'h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string, ytmusic-player-bar .title'
     );
     if (ytHeading?.textContent?.trim()) {
       return ytHeading.textContent.trim();
     }
-    return document.title.replace(/\s*-\s*YouTube$/i, '').trim();
+    return document.title
+      .replace(/^\(\d+\)\s*/, '')
+      .replace(/\s*-\s*YouTube$/i, '')
+      .trim();
   }
 
-  function extractPageDescriptionText(): string {
-    const parts: string[] = [];
-    const selectors = [
-      '#description-inline-expander',
-      'ytd-text-inline-expander#description-inline-expander',
-      '#snippet-text',
-      '#attributed-snippet-text',
-      'ytd-watch-metadata #description',
-      '#meta-contents #description',
-    ];
+  function extractPageDescriptionText(expectedYtVideoId?: string | null): string {
+    const host = window.location.hostname;
+    const isYouTube = host.includes('youtube.com');
+    const ytId = expectedYtVideoId ?? getYouTubeVideoIdFromPage();
+
+    // On YouTube SPA pages, never read stale DOM descriptions before watch metadata matches the new videoId
+    if (isYouTube && !host.includes('music.youtube') && ytId && !isYouTubeWatchMetadataFresh(ytId)) {
+      return '';
+    }
+
+    const selectors = isYouTube
+      ? [
+          'ytd-watch-metadata #description-inline-expander',
+          'ytd-watch-metadata ytd-text-inline-expander#description-inline-expander',
+          'ytd-watch-metadata #snippet-text',
+          'ytd-watch-metadata #attributed-snippet-text',
+          'ytd-watch-metadata #description',
+          '#description-inline-expander',
+          '#meta-contents #description',
+        ]
+      : [
+          '#description-inline-expander',
+          '#snippet-text',
+          '#attributed-snippet-text',
+          '#meta-contents #description',
+        ];
+
     for (const sel of selectors) {
       const el = document.querySelector<HTMLElement>(sel);
-      const txt = el?.innerText?.trim() || el?.textContent?.trim();
+      const txt = (el?.innerText?.trim() || el?.textContent?.trim() || '').slice(0, 800);
       if (txt) {
-        parts.push(txt.slice(0, 800));
-        break;
+        // Guard against SPA lag where the new video's description node still displays the previous video's text
+        if (
+          isYouTube &&
+          ytId &&
+          lastKnownYouTubeMeta.videoId &&
+          lastKnownYouTubeMeta.videoId !== ytId &&
+          lastKnownYouTubeMeta.description &&
+          txt === lastKnownYouTubeMeta.description
+        ) {
+          return '';
+        }
+        return txt;
       }
     }
-    const metaDesc = document
-      .querySelector<HTMLMetaElement>('meta[name="description"]')
-      ?.content?.trim();
-    if (metaDesc) parts.push(metaDesc);
-    return parts.join('\n').trim();
+
+    // NEVER read <meta name="description"> on YouTube: YouTube is an SPA and keeps the first video's
+    // server-rendered <meta name="description"> frozen in <head> across all subsequent song switches!
+    if (!isYouTube) {
+      const metaDesc = document
+        .querySelector<HTMLMetaElement>('meta[name="description"]')
+        ?.content?.trim();
+      if (metaDesc) return metaDesc;
+    }
+
+    return '';
+  }
+
+  async function waitForYouTubeMetadataReady(
+    expectedYtVideoId: string,
+    mySeq: number,
+    maxWaitMs = 2400
+  ): Promise<void> {
+    if (!window.location.hostname.includes('youtube.com') || window.location.hostname.includes('music.youtube')) {
+      return;
+    }
+    const isSwitchingVideos =
+      Boolean(lastKnownYouTubeMeta.videoId) && lastKnownYouTubeMeta.videoId !== expectedYtVideoId;
+    const startedAt = Date.now();
+    let freshSince = 0;
+
+    while (Date.now() - startedAt < maxWaitMs) {
+      if (mySeq !== pipelineSeq) return;
+      const metaFresh = isYouTubeWatchMetadataFresh(expectedYtVideoId);
+      const title = extractPageVideoTitle(expectedYtVideoId);
+      const desc = extractPageDescriptionText(expectedYtVideoId);
+
+      const titleReady =
+        Boolean(title) && (!isSwitchingVideos || title !== lastKnownYouTubeMeta.title);
+      if (metaFresh && titleReady) {
+        if (!freshSince) freshSince = Date.now();
+        const descReady =
+          !isSwitchingVideos ||
+          !lastKnownYouTubeMeta.description ||
+          (Boolean(desc) && desc !== lastKnownYouTubeMeta.description) ||
+          Date.now() - freshSince >= 550;
+        if (descReady) return;
+      }
+
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+    }
   }
 
   function findPrimaryVideoElement(): HTMLVideoElement | null {
@@ -467,11 +587,20 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     const cached = await getCachedExtensionTrack(videoId, prefs.targetLanguage);
     if (!cached) return 'miss';
 
-    const pageTitle = extractPageVideoTitle();
-    const descText = extractPageDescriptionText();
+    const ytId = getYouTubeVideoIdFromPage();
+    const metaFresh = !ytId || isYouTubeWatchMetadataFresh(ytId);
+    const pageTitle = metaFresh ? extractPageVideoTitle(ytId) : '';
+    const descText = metaFresh ? extractPageDescriptionText(ytId) : '';
+    if (ytId && metaFresh && pageTitle) {
+      lastKnownYouTubeMeta = {
+        videoId: ytId,
+        title: pageTitle,
+        description: descText,
+      };
+    }
 
-    // Auto-repair stale translated fan-sub caches on subtitled uploads (e.g. Vietnamese text cached for a [Vietsub + Pinyin] Chinese video)
-    if (isStaleNonNativeCachedTrack(cached, pageTitle, descText)) {
+    // Auto-repair stale translated fan-sub caches on subtitled uploads (only when current video's metadata is fresh)
+    if (pageTitle && isStaleNonNativeCachedTrack(cached, pageTitle, descText)) {
       return 'stale';
     }
 
@@ -610,17 +739,31 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     const videoId = getCanonicalVideoId();
     const ytVideoId = getYouTubeVideoIdFromPage();
     currentCanonicalVideoId = videoId;
-    const rawTitle = manualTitle || extractPageVideoTitle();
-    const descriptionText = manualTitle ? '' : extractPageDescriptionText();
-    const parsedTitle = cleanVideoTitle(rawTitle);
-    const trackName = parsedTitle.title || rawTitle;
-    const artistName = manualArtist || parsedTitle.artist;
 
     // 1. Check per-song chrome.storage.local cache first (0 API calls on replay!)
     if (!manualTitle && !options?.forceFetch) {
       const status = await restoreSavedSongIfPresent(videoId);
       if (status === 'restored' || mySeq !== pipelineSeq) return;
     }
+
+    // Wait for YouTube's SPA watch metadata (title + description) to bind to the new videoId
+    if (ytVideoId && !manualTitle) {
+      await waitForYouTubeMetadataReady(ytVideoId, mySeq);
+      if (mySeq !== pipelineSeq) return;
+    }
+
+    const rawTitle = manualTitle || extractPageVideoTitle(ytVideoId);
+    const descriptionText = manualTitle ? '' : extractPageDescriptionText(ytVideoId);
+    if (ytVideoId && !manualTitle && rawTitle) {
+      lastKnownYouTubeMeta = {
+        videoId: ytVideoId,
+        title: rawTitle,
+        description: descriptionText,
+      };
+    }
+    const parsedTitle = cleanVideoTitle(rawTitle);
+    const trackName = parsedTitle.title || rawTitle;
+    const artistName = manualArtist || parsedTitle.artist;
 
     wasFromCache = false;
     isLoading = true;

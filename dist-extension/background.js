@@ -1,4 +1,4 @@
-import { i as searchLrclibManualInExtension, n as fetchLrclibInExtension, o as transcribeYouTubeVideoInExtension, r as lookupWordBreakdownInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-CH8FAYZM.js";
+import { i as searchLrclibManualInExtension, n as fetchLrclibInExtension, o as transcribeYouTubeVideoInExtension, r as lookupWordBreakdownInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-BGEVtazE.js";
 import { t as getExtensionApiKey } from "./chunks/storage-CVG8rH70.js";
 // extension/background.ts
 var OFFSCREEN_DOCUMENT_PATH = "offscreen.html";

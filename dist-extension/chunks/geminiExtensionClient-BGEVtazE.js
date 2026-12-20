@@ -22346,6 +22346,7 @@ function countNativeScriptChars(text) {
 	const matches = text.match(/[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/g);
 	return matches ? matches.length : 0;
 }
+var DESC_FOREIGN_SONG_CUE_REGEX = /(?:vietsub|engsub|thaisub|indosub|pinyin|romaji|romanized|tên\s*gốc|bài\s*hát\s*gốc|nguyên\s*khúc|原唱|原曲|歌名|曲名|中文歌名|nhạc\s*trung|nhạc\s*hoa|nhạc\s*nhật|nhạc\s*hàn)/i;
 /**
 * Detects whether a YouTube video title/description represents a subtitled foreign-language
 * music upload (e.g., "[Vietsub + Pinyin] ...", "[Engsub] ...") or lists native CJK/JP/KR cues.
@@ -22353,7 +22354,7 @@ function countNativeScriptChars(text) {
 function isSubtitledForeignUpload(rawTitle, descriptionText = "") {
 	if (SUBTITLED_UPLOAD_REGEX.test(rawTitle)) return true;
 	if (hasNativeAsianScript(rawTitle)) return true;
-	if (descriptionText && hasNativeAsianScript(descriptionText)) return true;
+	if (descriptionText && hasNativeAsianScript(descriptionText) && DESC_FOREIGN_SONG_CUE_REGEX.test(descriptionText)) return true;
 	return false;
 }
 /**
@@ -51465,7 +51466,7 @@ async function fetchLrclibInExtension(params) {
 	const secondaryQueries = [];
 	const trace = [];
 	let resolvedMeta = null;
-	const extracted = extractNativeQueriesFromText([rawTitle, descriptionText].filter(Boolean).join("\n"));
+	const extracted = extractNativeQueriesFromText(preferNative ? [rawTitle, descriptionText].filter(Boolean).join("\n") : rawTitle);
 	if (extracted.originalTitle) nativeTitles.push(extracted.originalTitle);
 	if (extracted.originalArtist) nativeArtists.push(extracted.originalArtist);
 	nativePairs.push(...extracted.nativePairs);

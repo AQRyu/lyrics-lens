@@ -54,6 +54,9 @@ export function countNativeScriptChars(text: string): number {
   return matches ? matches.length : 0;
 }
 
+const DESC_FOREIGN_SONG_CUE_REGEX =
+  /(?:vietsub|engsub|thaisub|indosub|pinyin|romaji|romanized|tên\s*gốc|bài\s*hát\s*gốc|nguyên\s*khúc|原唱|原曲|歌名|曲名|中文歌名|nhạc\s*trung|nhạc\s*hoa|nhạc\s*nhật|nhạc\s*hàn)/i;
+
 /**
  * Detects whether a YouTube video title/description represents a subtitled foreign-language
  * music upload (e.g., "[Vietsub + Pinyin] ...", "[Engsub] ...") or lists native CJK/JP/KR cues.
@@ -61,7 +64,13 @@ export function countNativeScriptChars(text: string): number {
 export function isSubtitledForeignUpload(rawTitle: string, descriptionText = ''): boolean {
   if (SUBTITLED_UPLOAD_REGEX.test(rawTitle)) return true;
   if (hasNativeAsianScript(rawTitle)) return true;
-  if (descriptionText && hasNativeAsianScript(descriptionText)) return true;
+  if (
+    descriptionText &&
+    hasNativeAsianScript(descriptionText) &&
+    DESC_FOREIGN_SONG_CUE_REGEX.test(descriptionText)
+  ) {
+    return true;
+  }
   return false;
 }
 

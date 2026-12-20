@@ -1,4 +1,4 @@
-import { a as transcribeLiveAudioChunkInExtension, s as formatTimestamp } from "./chunks/geminiExtensionClient-CH8FAYZM.js";
+import { a as transcribeLiveAudioChunkInExtension, s as formatTimestamp } from "./chunks/geminiExtensionClient-BGEVtazE.js";
 // src/shared/liveAudioWindow.ts
 /**
 * Connects a Web Audio source node into a vocal-presence bandpass chain before feeding

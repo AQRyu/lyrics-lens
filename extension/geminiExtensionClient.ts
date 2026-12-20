@@ -125,8 +125,10 @@ export async function fetchLrclibInExtension(params: {
   let resolvedMeta: { originalTitle: string; originalArtist: string; matchedQuery: string } | null =
     null;
 
-  // 1. Extract native CJK/Kana/Hangul queries from YouTube/Spotify title + DOM description FIRST (zero quota!)
-  const combinedSource = [rawTitle, descriptionText].filter(Boolean).join('\n');
+  // 1. Extract native CJK/Kana/Hangul queries from title (and description only for subtitled/native uploads)
+  const combinedSource = preferNative
+    ? [rawTitle, descriptionText].filter(Boolean).join('\n')
+    : rawTitle;
   const extracted = extractNativeQueriesFromText(combinedSource);
   if (extracted.originalTitle) nativeTitles.push(extracted.originalTitle);
   if (extracted.originalArtist) nativeArtists.push(extracted.originalArtist);
