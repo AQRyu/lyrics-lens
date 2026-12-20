@@ -22197,6 +22197,124 @@ function buildLiveAudioChunkSystemInstruction(targetLanguage) {
 		"6. Set offsetSec accurately to where each sung phrase begins within this audio clip (starting from 0.0)."
 	].join("\n");
 }
+/**
+* Ordered model chain for full-song YouTube multimodal video transcription:
+* Prefers gemini-helium (thinkingLevel: 'low') for high Cantonese/bilingual vocal + visual accuracy,
+* failing over to gemini-3.5-flash-lite and gemini-4-hydrogen on quota or transient errors.
+*/
+function getYouTubeTranscriptionModelChain(preferred) {
+	const defaultOrder = [
+		{
+			id: "gemini-helium",
+			label: "Gemini 4 Flash (Helium)",
+			badge: "High-accuracy Video",
+			thinkingLevel: "low"
+		},
+		ANNOTATION_MODELS[0],
+		ANNOTATION_MODELS[2]
+	];
+	if (!preferred || preferred === "auto") return defaultOrder;
+	const chosen = defaultOrder.find((m) => m.id === preferred);
+	if (!chosen) return defaultOrder;
+	return [chosen, ...defaultOrder.filter((m) => m.id !== chosen.id)];
+}
+var YOUTUBE_VIDEO_TRANSCRIPTION_SCHEMA = {
+	type: "object",
+	properties: {
+		isInstrumental: {
+			type: "boolean",
+			description: "True ONLY when the entire video contains instrumental music, ambient sound, or no human singing lyrics."
+		},
+		detectedLanguage: {
+			type: "string",
+			description: "Primary language(s) sung in the video (e.g., \"Mandarin Chinese\", \"Cantonese\", \"Cantonese, Vietnamese\", \"Japanese\", \"Korean\"). Use \"Instrumental\" if no singing vocals exist."
+		},
+		pronunciationSystem: {
+			type: "string",
+			description: "Pronunciation guide used (e.g., \"Tone-marked Pinyin\", \"Jyutping\", \"Hepburn Romaji\", \"Revised Romanization\", \"None\")."
+		},
+		durationSec: {
+			type: "integer",
+			description: "Approximate total duration of the video in whole seconds."
+		},
+		lines: {
+			type: "array",
+			description: "Every distinct sung lyric line across the ENTIRE song from start to finish in strict chronological order. Empty array ONLY if isInstrumental is true.",
+			items: {
+				type: "object",
+				properties: {
+					timestamp: {
+						type: "string",
+						description: "Exact start time of this sung line in strict MM:SS format (e.g. \"00:23\", \"01:56\", \"03:24\"). Never use decimal minutes."
+					},
+					original: {
+						type: "string",
+						description: "Exact sung lyric text in its native script for that line (e.g., Chinese characters for Mandarin/Cantonese, Vietnamese with diacritics for Vietnamese, Japanese Kanji/Kana for Japanese, Hangul for Korean)."
+					},
+					pronunciation: {
+						type: "string",
+						description: "Accurate pronunciation guide for non-Latin scripts: Jyutping with tone numbers for Cantonese (e.g., \"dong1 tin1 san1 tai2 tip3 gan6\"), tone-marked Pinyin for Mandarin Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean. Leave empty string \"\" for Latin-script lines like Vietnamese or English."
+					},
+					translation: {
+						type: "string",
+						description: "Natural, poetic, faithful translation into the requested target language. If the line is already in the target language, keep a clean concise meaning or leave empty only if identical."
+					}
+				},
+				required: [
+					"timestamp",
+					"original",
+					"pronunciation",
+					"translation"
+				]
+			}
+		}
+	},
+	required: [
+		"isInstrumental",
+		"detectedLanguage",
+		"pronunciationSystem",
+		"lines"
+	]
+};
+function buildYouTubeVideoTranscriptionSystemInstruction(targetLanguage) {
+	return [
+		"You are LyricLens, an expert multimodal singing-voice transcriber, phonetics specialist, and lyric translator.",
+		"Analyze the attached YouTube music video (both audio vocals and any burned-in on-screen lyrics to verify exact characters/spelling).",
+		"Rules:",
+		"1. If the entire track is purely instrumental / BGM with NO human singing vocals, return {\"isInstrumental\":true,\"detectedLanguage\":\"Instrumental\",\"pronunciationSystem\":\"None\",\"lines\":[]}.",
+		"2. Otherwise, set isInstrumental: false and transcribe EVERY distinct sung lyric line across the ENTIRE song from 00:00 to the end in strict chronological order.",
+		"3. ALWAYS format each line timestamp as strict \"MM:SS\" (e.g. \"00:23\", \"01:56\", \"03:24\") matching the exact moment singing begins for that line.",
+		"4. For bilingual or mashup songs (e.g. Cantonese + Vietnamese, Mandarin + English), preserve the exact sung language on EVERY line — never force one language over another.",
+		"5. Pronunciation accuracy:",
+		"   - Cantonese: ALWAYS output accurate Jyutping with tone numbers (e.g. \"dong1 tin1 san1 tai2 tip3 gan6\") and include \"Cantonese\" in detectedLanguage and \"Jyutping\" in pronunciationSystem.",
+		"   - Mandarin Chinese: ALWAYS output tone-marked Pinyin (e.g. \"yuè guāng sǎ zài jiē tóu\").",
+		"   - Japanese: Hepburn Romaji. Korean: Revised Romanization.",
+		"   - Latin-script lines (Vietnamese, English, Spanish, French, etc.): leave pronunciation as empty string \"\".",
+		`6. Translate EVERY line naturally and faithfully into ${targetLanguage}.`,
+		"7. Exclude intro credits, channel promos, and subscriber text — include only actual sung lyrics."
+	].join("\n");
+}
+/**
+* Parses strict "MM:SS", "HH:MM:SS", or "MM:SS.xx" timestamp strings into milliseconds.
+*/
+function parseMmSsTimestampToMs(raw) {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.round(raw * 1e3);
+	const cleaned = String(raw ?? "").trim().replace(/^\[|\]$/g, "");
+	if (!cleaned) return 0;
+	const parts = cleaned.split(":");
+	if (parts.length === 2) {
+		const mins = parseInt(parts[0], 10);
+		const secs = parseFloat(parts[1]);
+		if (Number.isFinite(mins) && Number.isFinite(secs) && mins >= 0 && secs >= 0) return Math.round((mins * 60 + secs) * 1e3);
+	} else if (parts.length === 3) {
+		const hrs = parseInt(parts[0], 10);
+		const mins = parseInt(parts[1], 10);
+		const secs = parseFloat(parts[2]);
+		if (Number.isFinite(hrs) && Number.isFinite(mins) && Number.isFinite(secs)) return Math.round((hrs * 3600 + mins * 60 + secs) * 1e3);
+	}
+	const asNum = parseFloat(cleaned);
+	return Number.isFinite(asNum) && asNum >= 0 ? Math.round(asNum * 1e3) : 0;
+}
 // src/shared/lrcMatcher.ts
 var HANZI_REGEX$1 = /[\u4E00-\u9FFF]/;
 var KANA_REGEX = /[\u3040-\u30FF]/;
@@ -22205,7 +22323,9 @@ var NATIVE_ASIAN_SCRIPT_REGEX = /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/;
 var SUBTITLED_UPLOAD_REGEX = /\b(vietsub|engsub|thaisub|indosub|sub\s*viet|pinyin|romaji|romanized|romanization|nhạc\s*trung|nhạc\s*hoa|nhạc\s*nhật|nhạc\s*hàn|c-?pop|j-?pop|k-?pop|douyin|tiktok\s*china|ost\s*vietsub)\b/i;
 var REMIX_VARIANT_REGEX = /\b(dj|remix|sped\s*up|nightcore|slowed|reverb|8d|mashup|instrumental|karaoke|ver\.?\s*cover|piano\s*ver|guitar\s*ver|lofi)\b/i;
 var CREDIT_LINE_REGEX = /^(trình\s*bày|ca\s*sĩ|sáng\s*tác|lời\s*việt|vietsub|sub|translator|edit|timing|encode|作词|作曲|编曲|演唱|制作人|混音|母带|和声|吉他|录音|监制|词\s*[:：]|曲\s*[:：]|[-—–_·•\s]+$)/i;
-var CJK_BOILERPLATE_REGEX = /(動態歌詞|动态歌词|歌詞版|歌词版|純享版|纯享版|完整版|高清|無損|无损|現場版|现场版|官方|高音質|高音质|抖音|快手|熱歌|热歌|鈴聲|铃声|伴奏|翻唱|試聽|试听|音樂|音乐|lyrics?|mv|hd|4k|tiktok|douyin|vietsub|engsub|pinyin|karaoke|official)/i;
+var CJK_BOILERPLATE_REGEX = /(動態歌詞|动态歌词|歌詞版|歌词版|純享版|纯享版|完整版|高清|無損|无损|現場版|现场版|官方|高音質|高音质|抖音|快手|熱歌|热歌|鈴聲|铃声|伴奏|翻唱|試聽|试听|音樂|音乐|合唱版|合聲版|合声版|純音樂|纯音乐|鋼琴版|钢琴版|lyrics?|mv|hd|4k|tiktok|douyin|vietsub|engsub|pinyin|karaoke|official)/i;
+var CUSTOM_ARRANGEMENT_TITLE_REGEX = /(#?ai\s*cover\b|thanh\s*âm\s*huyễn\s*hóa\s*từ\s*ai|\bmashup\b|\bmedley\b|\bliên\s*khúc\b|串烧|串燒|\bhợp\s*xướng\b|合唱版|\bsped\s*up\b|\bslowed\b|\bnightcore\b|\bdj\s*remix\b|\b8d\s*audio\b|\bremix\b|\bcover\s*by\b)/i;
+var MULTI_ORIGINAL_SONG_DESC_REGEX = /(?:nguyên\s*khúc|original\s*songs?|bài\s*hát\s*gốc|原曲)\s*[:：][^\n]*\+[^\n]*/i;
 var METADATA_LABEL_PREFIX_REGEX = /^(?:chinese|mandarin|japanese|korean|original(?:\s+title)?|song(?:\s+name)?|title|track|artist|singer|performer|ost|tên\s*gốc|tên\s*bài\s*hát|bài\s*hát|ca\s*sĩ|trình\s*bày|nhạc|原唱|歌名|曲名|歌曲|原曲|歌手|演唱)\s*[:：]\s*/i;
 function stripMetadataLabelPrefix(text) {
 	return text.replace(METADATA_LABEL_PREFIX_REGEX, "").trim();
@@ -22237,6 +22357,28 @@ function isSubtitledForeignUpload(rawTitle, descriptionText = "") {
 	return false;
 }
 /**
+* Detects whether a YouTube music video is a custom AI cover, choir arrangement, mashup,
+* or heavily altered remix whose actual sung lyrics/timing will diverge from any studio LRC.
+*/
+function isCustomArrangementOrMashup(rawTitle, descriptionText = "") {
+	const titleMatch = rawTitle.match(CUSTOM_ARRANGEMENT_TITLE_REGEX);
+	if (titleMatch) return {
+		isCustom: true,
+		reason: `Detected custom arrangement/cover ("${titleMatch[0].trim()}") — using direct AI video transcription for accurate lyrics & sync.`
+	};
+	const descSlice = descriptionText.slice(0, 1200);
+	if (MULTI_ORIGINAL_SONG_DESC_REGEX.test(descSlice)) return {
+		isCustom: true,
+		reason: "Detected multi-song mashup in video description — using direct AI video transcription for exact bilingual/mashup lyrics."
+	};
+	const descAiMatch = descSlice.match(/(#ai\s*cover\b|thanh\s*âm\s*huyễn\s*hóa\s*từ\s*ai|\bmashup\b|合唱版)/i);
+	if (descAiMatch) return {
+		isCustom: true,
+		reason: `Detected custom AI cover/arrangement ("${descAiMatch[0].trim()}") — using direct AI video transcription.`
+	};
+	return { isCustom: false };
+}
+/**
 * Extracts native-script (Chinese / Japanese / Korean) song title & artist query candidates
 * from a YouTube title or description text at zero API cost.
 */
@@ -22257,11 +22399,13 @@ function extractNativeQueriesFromText(text) {
 		const segments = lineWithoutTags.split(/[\/|｜]/).map((s) => s.trim()).filter(Boolean);
 		for (const seg of segments) {
 			if (!hasNativeAsianScript(seg)) continue;
-			const bracketMatch = seg.match(/[《「『【]([^》」』】]{2,36})[》」』】]/);
-			if (bracketMatch && hasNativeAsianScript(bracketMatch[1]) && !CJK_BOILERPLATE_REGEX.test(bracketMatch[1])) {
-				const inner = bracketMatch[1].trim();
-				originalTitle ??= inner;
-				nativeQueries.push(inner);
+			const parenMatches = seg.matchAll(/[《「『【(（]([^》」』】)）]{1,36})[》」』】)）]/g);
+			for (const pm of parenMatches) {
+				const inner = pm[1].trim();
+				if (inner && hasNativeAsianScript(inner) && !CJK_BOILERPLATE_REGEX.test(inner)) {
+					originalTitle ??= inner;
+					nativeQueries.push(inner);
+				}
 			}
 			const dashParts = seg.split(/\s*[-–—]\s*/).map((p) => p.replace(/[《》「」『』【】]/g, "").trim()).filter((p) => p.length > 0 && !CJK_BOILERPLATE_REGEX.test(p));
 			if (dashParts.length >= 2) {
@@ -22269,7 +22413,7 @@ function extractNativeQueriesFromText(text) {
 				const p1Native = hasNativeAsianScript(dashParts[1]);
 				if (p0Native && p1Native) {
 					const clean0 = stripMetadataLabelPrefix(dashParts[0]);
-					const clean1 = stripMetadataLabelPrefix(dashParts[1]).split(/[,，、&x×]/i)[0].trim();
+					const clean1 = stripMetadataLabelPrefix(dashParts[1]).split(/[,，、&×]|\s+x\s+/i)[0].trim();
 					const minOk0 = clean0.length >= 2 || clean0.length === 1 && hasNativeAsianScript(clean0);
 					const minOk1 = clean1.length >= 2 || clean1.length === 1 && hasNativeAsianScript(clean1);
 					if (minOk0 && minOk1) {
@@ -22287,7 +22431,7 @@ function extractNativeQueriesFromText(text) {
 					}
 				} else if (p0Native) {
 					const cleanSong = stripMetadataLabelPrefix(dashParts[0]);
-					const cleanArtist = stripMetadataLabelPrefix(dashParts[1]).split(/[,，、&x×]/i)[0].trim();
+					const cleanArtist = stripMetadataLabelPrefix(dashParts[1]).split(/[,，、&×]|\s+x\s+/i)[0].trim();
 					if ((cleanSong.length >= 2 || cleanSong.length === 1 && hasNativeAsianScript(cleanSong)) && cleanSong.length <= 42) {
 						originalTitle ??= cleanSong;
 						if (cleanArtist && cleanArtist.length <= 30) originalArtist ??= cleanArtist;
@@ -51055,14 +51199,21 @@ function generateLocalPinyinLine(text) {
 		return "";
 	}
 }
+var CANTONESE_HINT_REGEX = /\b(cantonese|yue|jyutping|yale)\b|粤语|粵語|廣東話|广东话/i;
+var JYUTPING_PATTERN_REGEX = /(?:^|\s)[a-z]{1,6}[1-6](?:\s+[a-z]{1,6}[1-6]){1,}/i;
+function isCantoneseLanguageHint(detectedLanguage, pronunciationSystem) {
+	const combined = `${detectedLanguage ?? ""} ${pronunciationSystem ?? ""}`;
+	return CANTONESE_HINT_REGEX.test(combined);
+}
 /**
 * Post-annotation safeguard: if the original line is Mandarin Chinese (contains Hanzi and no
-* Kana/Hangul), always guarantee accurate tone-marked Pinyin even if the LLM omitted it,
-* echoed Hanzi back, or returned non-Pinyin phonetics.
+* Kana/Hangul), guarantee accurate tone-marked Pinyin — while preserving Cantonese Jyutping
+* verbatim when the track or line uses Cantonese pronunciation.
 */
-function ensureReliablePronunciation(original, modelPronunciation, fallbackLocal) {
-	const localPinyin = fallbackLocal || generateLocalPinyinLine(original);
+function ensureReliablePronunciation(original, modelPronunciation, fallbackLocal, options) {
 	const candidate = (modelPronunciation ?? "").trim();
+	if ((isCantoneseLanguageHint(options?.detectedLanguage, options?.pronunciationSystem) || JYUTPING_PATTERN_REGEX.test(candidate)) && candidate && !HANZI_REGEX.test(candidate) && /[a-zA-Z]/.test(candidate)) return candidate;
+	const localPinyin = fallbackLocal || generateLocalPinyinLine(original);
 	if (localPinyin) {
 		if (!candidate || HANZI_REGEX.test(candidate) || !/[a-zA-Z]/.test(candidate)) return localPinyin;
 		if (/[ơưđăêôƠƯĐĂÊÔ]/.test(candidate)) return localPinyin;
@@ -51070,6 +51221,42 @@ function ensureReliablePronunciation(original, modelPronunciation, fallbackLocal
 		return candidate;
 	}
 	return candidate;
+}
+// src/shared/lrcParser.ts
+/**
+* Formats milliseconds into tabular MM:SS.cc display format.
+*/
+function formatTimestamp(ms, includeCentiseconds = false) {
+	const safeMs = Math.max(0, Math.round(ms));
+	const totalSeconds = Math.floor(safeMs / 1e3);
+	const minutes = Math.floor(totalSeconds / 60);
+	const seconds = totalSeconds % 60;
+	const centiseconds = Math.floor(safeMs % 1e3 / 10);
+	const mm = String(minutes).padStart(2, "0");
+	const ss = String(seconds).padStart(2, "0");
+	if (!includeCentiseconds) return `${mm}:${ss}`;
+	return `${mm}:${ss}.${String(centiseconds).padStart(2, "0")}`;
+}
+/**
+* Extracts an 11-character YouTube video ID from standard watch, youtu.be, shorts, embed, or music URLs.
+*/
+function extractYouTubeVideoId(input) {
+	const trimmed = input.trim();
+	if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+	try {
+		const url = new URL(trimmed);
+		if (url.hostname === "youtu.be") {
+			const id = url.pathname.replace(/^\//, "").split("/")[0];
+			return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+		}
+		if (url.hostname.includes("youtube.com")) {
+			const v = url.searchParams.get("v");
+			if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+			const parts = url.pathname.split("/").filter(Boolean);
+			if ((parts[0] === "embed" || parts[0] === "shorts" || parts[0] === "live") && parts[1]) return /^[a-zA-Z0-9_-]{11}$/.test(parts[1]) ? parts[1] : null;
+		}
+	} catch {}
+	return null;
 }
 // src/shared/lyricsProviders.ts
 var LRC_TIMESTAMP_LINE = /\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/;
@@ -51231,8 +51418,8 @@ async function searchSecondarySyncedProviders(queries, durationSec) {
 }
 // extension/geminiExtensionClient.ts
 var LRCLIB_USER_AGENT = "LyricLens Chrome Extension v1.2 (https://lrclib.net)";
-async function runExtensionModelFallback(preferredModel, execute) {
-	const chain = getModelChain(preferredModel);
+async function runExtensionModelFallback(preferredModel, execute, customChain) {
+	const chain = customChain ?? getModelChain(preferredModel);
 	let lastErr;
 	for (let i = 0; i < chain.length; i++) {
 		const spec = chain[i];
@@ -51349,7 +51536,9 @@ async function fetchLrclibInExtension(params) {
 			};
 		}
 	}
-	if (params.apiKey && rawTitle && (allCandidates.length === 0 || preferNative && !hasSyncedCloseMatch())) try {
+	const customCheck = isCustomArrangementOrMashup(rawTitle, descriptionText);
+	if (customCheck.isCustom && customCheck.reason) trace.push(customCheck.reason);
+	if (!customCheck.isCustom && params.apiKey && rawTitle && (allCandidates.length === 0 || preferNative && !hasSyncedCloseMatch())) try {
 		const ai = new GoogleGenAI({ apiKey: params.apiKey });
 		const contextSnippet = descriptionText ? `${rawTitle}\n\nVideo description excerpt:\n${descriptionText.slice(0, 400)}` : rawTitle;
 		const { data: interaction } = await runExtensionModelFallback("auto", (spec) => ai.interactions.create({
@@ -51399,12 +51588,17 @@ async function fetchLrclibInExtension(params) {
 		nativePairs,
 		preferNativeScript: preferNative
 	});
-	if (ranked.match) trace.push(`Picked [${(ranked.match.provider || "lrclib").toUpperCase()}] ${ranked.match.trackName} — ${ranked.match.artistName} (${ranked.match.isSynced ? "synced" : "plain"})`);
+	const effectiveMatch = customCheck.isCustom ? null : ranked.match;
+	const recommendAiVideo = Boolean(params.videoId && (customCheck.isCustom || !effectiveMatch));
+	if (effectiveMatch) trace.push(`Picked [${(effectiveMatch.provider || "lrclib").toUpperCase()}] ${effectiveMatch.trackName} — ${effectiveMatch.artistName} (${effectiveMatch.isSynced ? "synced" : "plain"})`);
+	else if (recommendAiVideo) trace.push("Auto-routing to Gemini multimodal YouTube video transcription");
 	return {
-		match: ranked.match,
+		match: effectiveMatch,
 		candidates: ranked.candidates.slice(0, 18),
 		resolvedMeta,
-		noNativeSyncedReason: ranked.noNativeSyncedReason,
+		noNativeSyncedReason: customCheck.isCustom ? customCheck.reason : ranked.noNativeSyncedReason,
+		recommendAiVideo,
+		customArrangementReason: customCheck.reason,
 		trace
 	};
 }
@@ -51446,17 +51640,20 @@ async function annotateBatchInExtension(params) {
 		pronunciation: m.pronunciation ?? "",
 		translation: m.translation ?? ""
 	});
-	const chineseTrack = isChineseLyrics(safeLines);
+	const mandarinChineseTrack = !isCantoneseLanguageHint(parsed.detectedLanguage, parsed.pronunciationSystem) && isChineseLyrics(safeLines);
 	return {
-		detectedLanguage: chineseTrack ? "Mandarin Chinese" : parsed.detectedLanguage || "Auto-detected",
-		pronunciationSystem: chineseTrack ? "Tone-marked Pinyin" : parsed.pronunciationSystem || "Romanization",
+		detectedLanguage: mandarinChineseTrack ? "Mandarin Chinese" : parsed.detectedLanguage || "Auto-detected",
+		pronunciationSystem: mandarinChineseTrack ? "Tone-marked Pinyin" : parsed.pronunciationSystem || "Romanization",
 		usedModel,
 		lines: safeLines.map((src) => {
 			const hit = byOriginal.get(src.original);
 			return {
 				startTimeMs: src.startTimeMs,
 				original: src.original,
-				pronunciation: ensureReliablePronunciation(src.original, hit?.pronunciation),
+				pronunciation: ensureReliablePronunciation(src.original, hit?.pronunciation, void 0, {
+					detectedLanguage: parsed.detectedLanguage,
+					pronunciationSystem: parsed.pronunciationSystem
+				}),
 				translation: hit?.translation ?? ""
 			};
 		})
@@ -51548,4 +51745,61 @@ async function transcribeLiveAudioChunkInExtension(params) {
 		latencyMs: Date.now() - started
 	};
 }
-export { transcribeLiveAudioChunkInExtension as a, searchLrclibManualInExtension as i, fetchLrclibInExtension as n, lookupWordBreakdownInExtension as r, annotateBatchInExtension as t };
+async function transcribeYouTubeVideoInExtension(params) {
+	const cleanedId = extractYouTubeVideoId(params.videoId);
+	if (!cleanedId) throw new Error("Valid YouTube video ID is required for AI video transcription.");
+	const ai = new GoogleGenAI({ apiKey: params.apiKey });
+	const canonicalUrl = `https://www.youtube.com/watch?v=${cleanedId}`;
+	const prompt = [
+		params.trackTitle ? `Video Title: ${params.trackTitle}` : "",
+		`Target Translation Language: ${params.targetLanguage}`,
+		"Listen closely to the singing vocals across the ENTIRE video (and read any burned-in lyrics if shown to verify exact characters/spelling).",
+		"Return every distinct sung lyric line from start to finish in strict chronological MM:SS timestamp order, preserving the exact sung language on each line, accurate pronunciation (Jyutping with tone numbers for Cantonese, tone-marked Pinyin for Mandarin, Hepburn Romaji for Japanese, Revised Romanization for Korean, empty string for Latin-script languages), and natural translation into the target language.",
+		"If the video has NO human singing vocals (purely instrumental / BGM), set isInstrumental: true and lines: []."
+	].filter(Boolean).join("\n");
+	const { data: interaction, usedModel } = await runExtensionModelFallback(params.model, (spec) => ai.interactions.create({
+		model: spec.id,
+		input: [{
+			type: "video",
+			uri: canonicalUrl
+		}, {
+			type: "text",
+			text: prompt
+		}],
+		system_instruction: buildYouTubeVideoTranscriptionSystemInstruction(params.targetLanguage),
+		generation_config: { thinking_level: spec.thinkingLevel },
+		response_format: {
+			type: "text",
+			mime_type: "application/json",
+			schema: YOUTUBE_VIDEO_TRANSCRIPTION_SCHEMA
+		},
+		store: false
+	}), getYouTubeTranscriptionModelChain(params.model));
+	const rawText = interaction.output_text?.trim();
+	if (!rawText) throw new Error(`Empty video transcription output from ${usedModel}.`);
+	const parsed = JSON.parse(rawText);
+	const detectedLanguage = parsed.detectedLanguage || "Auto-detected";
+	const pronunciationSystem = parsed.pronunciationSystem || "Auto";
+	const lines = (Array.isArray(parsed.lines) ? parsed.lines : []).map((item) => {
+		const original = String(item.original ?? "").trim();
+		return {
+			startTimeMs: parseMmSsTimestampToMs(item.timestamp),
+			original,
+			pronunciation: ensureReliablePronunciation(original, String(item.pronunciation ?? "").trim(), void 0, {
+				detectedLanguage,
+				pronunciationSystem
+			}),
+			translation: String(item.translation ?? "").trim()
+		};
+	}).filter((item) => item.original.length >= 1).sort((a, b) => a.startTimeMs - b.startTimeMs);
+	const isInstrumental = Boolean(parsed.isInstrumental) || lines.length === 0;
+	return {
+		isInstrumental,
+		detectedLanguage: isInstrumental ? "Instrumental" : detectedLanguage,
+		pronunciationSystem: isInstrumental ? "None" : pronunciationSystem,
+		durationSec: typeof parsed.durationSec === "number" && parsed.durationSec > 0 ? Math.round(parsed.durationSec) : void 0,
+		usedModel,
+		lines
+	};
+}
+export { transcribeLiveAudioChunkInExtension as a, searchLrclibManualInExtension as i, fetchLrclibInExtension as n, transcribeYouTubeVideoInExtension as o, lookupWordBreakdownInExtension as r, formatTimestamp as s, annotateBatchInExtension as t };

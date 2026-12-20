@@ -15,22 +15,28 @@ import {
   TITLE_RESOLUTION_SCHEMA,
   TITLE_RESOLUTION_SYSTEM_INSTRUCTION,
   WORD_BREAKDOWN_SCHEMA,
+  YOUTUBE_VIDEO_TRANSCRIPTION_SCHEMA,
   buildBatchSystemInstruction,
   buildLiveAudioChunkSystemInstruction,
   buildSingleLineSystemInstruction,
   buildWordBreakdownSystemInstruction,
+  buildYouTubeVideoTranscriptionSystemInstruction,
   getModelChain,
+  getYouTubeTranscriptionModelChain,
+  parseMmSsTimestampToMs,
   type AnnotationModelSpec,
 } from './src/shared/geminiSchemas.ts';
 import { extractYouTubeVideoId } from './src/shared/lrcParser.ts';
 import {
   extractNativeQueriesFromText,
   hasNativeAsianScript,
+  isCustomArrangementOrMashup,
   isSubtitledForeignUpload,
   rankLrclibCandidates,
 } from './src/shared/lrcMatcher.ts';
 import {
   ensureReliablePronunciation,
+  isCantoneseLanguageHint,
   isChineseLyrics,
 } from './src/shared/localPronunciation.ts';
 import { searchSecondarySyncedProviders } from './src/shared/lyricsProviders.ts';
@@ -91,10 +97,11 @@ function isRateLimitError(err: unknown): boolean {
  */
 async function runWithModelFallback<T>(params: {
   preferredModel?: string;
+  customChain?: AnnotationModelSpec[];
   onModelTry?: (spec: AnnotationModelSpec, isFailover: boolean) => void;
   execute: (spec: AnnotationModelSpec) => Promise<T>;
 }): Promise<{ data: T; usedModel: string }> {
-  const fullChain = getModelChain(params.preferredModel);
+  const fullChain = params.customChain ?? getModelChain(params.preferredModel);
   const now = Date.now();
   const ready = fullChain.filter((m) => (modelCooldownUntil.get(m.id) ?? 0) <= now);
   const cooling = fullChain.filter((m) => (modelCooldownUntil.get(m.id) ?? 0) > now);
@@ -498,8 +505,15 @@ async function startServer() {
         }
       }
 
+      const customCheck = isCustomArrangementOrMashup(rawTitle, descriptionText);
+      if (customCheck.isCustom && customCheck.reason) {
+        trace.push(customCheck.reason);
+      }
+
       // 5. Smart Gemini native-title resolution fallback when still lacking synced native lyrics
+      //    (skip if video is a custom AI cover/mashup — direct AI video transcription will handle it!)
       const needsGeminiResolve =
+        !customCheck.isCustom &&
         rawTitle &&
         (allCandidates.length === 0 || (preferNative && !hasNativeSyncedYet()));
 
@@ -548,17 +562,24 @@ async function startServer() {
         preferNativeScript: preferNative,
       });
 
-      if (ranked.match) {
+      const effectiveMatch = customCheck.isCustom ? null : ranked.match;
+      const recommendAiVideo = Boolean(videoId && (customCheck.isCustom || !effectiveMatch));
+
+      if (effectiveMatch) {
         trace.push(
-          `Selected [${(ranked.match.provider || 'lrclib').toUpperCase()}] ${ranked.match.trackName} — ${ranked.match.artistName} (${ranked.match.isSynced ? 'synced' : 'plain'})`
+          `Selected [${(effectiveMatch.provider || 'lrclib').toUpperCase()}] ${effectiveMatch.trackName} — ${effectiveMatch.artistName} (${effectiveMatch.isSynced ? 'synced' : 'plain'})`
         );
+      } else if (recommendAiVideo) {
+        trace.push('Auto-routing to Gemini multimodal YouTube video transcription');
       }
 
       res.json({
-        match: ranked.match,
+        match: effectiveMatch,
         candidates: ranked.candidates.slice(0, 18),
         resolvedMeta,
-        noNativeSyncedReason: ranked.noNativeSyncedReason,
+        noNativeSyncedReason: customCheck.isCustom ? customCheck.reason : ranked.noNativeSyncedReason,
+        recommendAiVideo,
+        customArrangementReason: customCheck.reason,
         trace,
       });
     } catch (err) {
@@ -645,13 +666,17 @@ async function startServer() {
       }
     }
 
-    const chineseTrack = isChineseLyrics(safeLines);
+    const cantoneseTrack = isCantoneseLanguageHint(
+      parsed.detectedLanguage,
+      parsed.pronunciationSystem
+    );
+    const mandarinChineseTrack = !cantoneseTrack && isChineseLyrics(safeLines);
 
     return {
-      detectedLanguage: chineseTrack
+      detectedLanguage: mandarinChineseTrack
         ? 'Mandarin Chinese'
         : parsed.detectedLanguage || 'Auto-detected',
-      pronunciationSystem: chineseTrack
+      pronunciationSystem: mandarinChineseTrack
         ? 'Tone-marked Pinyin'
         : parsed.pronunciationSystem || 'Romanization',
       lines: safeLines.map((src) => {
@@ -659,7 +684,10 @@ async function startServer() {
         return {
           startTimeMs: src.startTimeMs,
           original: src.original,
-          pronunciation: ensureReliablePronunciation(src.original, hit?.pronunciation),
+          pronunciation: ensureReliablePronunciation(src.original, hit?.pronunciation, undefined, {
+            detectedLanguage: parsed.detectedLanguage,
+            pronunciationSystem: parsed.pronunciationSystem,
+          }),
           translation: hit?.translation ?? '',
         };
       }),
@@ -1106,6 +1134,167 @@ async function startServer() {
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Mode A Stage 3 (SSE): Direct Gemini Multimodal YouTube Video Transcription + Pronunciation + Translation
+  // Automatically solves songs missing from LRC databases as well as AI covers, choir arrangements, and bilingual mashups.
+  app.post('/api/youtube/transcribe-stream', async (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const writeEvent = (eventName: string, payload: unknown) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const startedAt = Date.now();
+    let activeModelId = 'gemini-helium';
+
+    const progressTicker = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+        writeEvent('progress', {
+          stage: 'transcribing',
+          model: activeModelId,
+          elapsedSec,
+        });
+      }
+    }, 2000);
+
+    try {
+      getApiKey();
+      const {
+        videoId: rawVideoId,
+        targetLanguage = 'English',
+        trackTitle = '',
+        model = 'auto',
+      } = req.body as {
+        videoId?: string;
+        targetLanguage?: string;
+        trackTitle?: string;
+        model?: string;
+      };
+
+      const cleanedId = extractYouTubeVideoId(String(rawVideoId ?? '').trim());
+      if (!cleanedId) {
+        writeEvent('error', { error: 'Valid YouTube video ID or URL is required.' });
+        res.end();
+        return;
+      }
+
+      const canonicalUrl = `https://www.youtube.com/watch?v=${cleanedId}`;
+      const prompt = [
+        trackTitle ? `Video Title: ${trackTitle}` : '',
+        `Target Translation Language: ${targetLanguage}`,
+        'Listen closely to the singing vocals across the ENTIRE video (and read any burned-in lyrics if shown to verify exact characters/spelling).',
+        'Return every distinct sung lyric line from start to finish in strict chronological MM:SS timestamp order, preserving the exact sung language on each line, accurate pronunciation (Jyutping with tone numbers for Cantonese, tone-marked Pinyin for Mandarin, Hepburn Romaji for Japanese, Revised Romanization for Korean, empty string for Latin-script languages), and natural translation into the target language.',
+        'If the video has NO human singing vocals (purely instrumental / BGM), set isInstrumental: true and lines: [].',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const { data: interaction, usedModel } = await runWithModelFallback({
+        preferredModel: model,
+        customChain: getYouTubeTranscriptionModelChain(model),
+        onModelTry: (spec, isFailover) => {
+          activeModelId = spec.id;
+          writeEvent('progress', {
+            stage: isFailover ? 'failover' : 'transcribing',
+            model: spec.id,
+            elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+          });
+        },
+        execute: (spec) =>
+          ai.interactions.create({
+            model: spec.id,
+            input: [
+              { type: 'video', uri: canonicalUrl },
+              { type: 'text', text: prompt },
+            ],
+            system_instruction: buildYouTubeVideoTranscriptionSystemInstruction(targetLanguage),
+            generation_config: {
+              thinking_level: spec.thinkingLevel,
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: YOUTUBE_VIDEO_TRANSCRIPTION_SCHEMA,
+            },
+            store: false,
+          }),
+      });
+
+      if (clientClosed) return;
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        writeEvent('error', { error: 'Empty video transcription response from Gemini.' });
+        res.end();
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        isInstrumental?: boolean;
+        detectedLanguage?: string;
+        pronunciationSystem?: string;
+        durationSec?: number;
+        lines?: Array<{
+          timestamp?: string;
+          original?: string;
+          pronunciation?: string;
+          translation?: string;
+        }>;
+      };
+
+      const detectedLanguage = parsed.detectedLanguage || 'Auto-detected';
+      const pronunciationSystem = parsed.pronunciationSystem || 'Auto';
+
+      const normalizedLines = (Array.isArray(parsed.lines) ? parsed.lines : [])
+        .map((item) => {
+          const original = String(item.original ?? '').trim();
+          const startTimeMs = parseMmSsTimestampToMs(item.timestamp);
+          const pronunciation = ensureReliablePronunciation(
+            original,
+            String(item.pronunciation ?? '').trim(),
+            undefined,
+            { detectedLanguage, pronunciationSystem }
+          );
+          const translation = String(item.translation ?? '').trim();
+          return { startTimeMs, original, pronunciation, translation };
+        })
+        .filter((item) => item.original.length >= 1)
+        .sort((a, b) => a.startTimeMs - b.startTimeMs);
+
+      const isInstrumental = Boolean(parsed.isInstrumental) || normalizedLines.length === 0;
+
+      writeEvent('complete', {
+        isInstrumental,
+        detectedLanguage: isInstrumental ? 'Instrumental' : detectedLanguage,
+        pronunciationSystem: isInstrumental ? 'None' : pronunciationSystem,
+        durationSec:
+          typeof parsed.durationSec === 'number' && parsed.durationSec > 0
+            ? Math.round(parsed.durationSec)
+            : undefined,
+        usedModel,
+        lines: normalizedLines,
+      });
+      res.end();
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      writeEvent('error', { error: formatted.message });
+      res.end();
+    } finally {
+      clearInterval(progressTicker);
     }
   });
 

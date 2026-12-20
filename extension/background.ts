@@ -4,6 +4,7 @@ import {
   fetchLrclibInExtension,
   lookupWordBreakdownInExtension,
   searchLrclibManualInExtension,
+  transcribeYouTubeVideoInExtension,
 } from './geminiExtensionClient.ts';
 import { getExtensionApiKey } from './storage.ts';
 
@@ -152,9 +153,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           query: message.query,
           rawTitle: message.rawTitle,
           descriptionText: message.descriptionText,
+          videoId: message.videoId,
           apiKey: apiKey || undefined,
         });
         return { ok: true, ...result };
+      }
+
+      case 'LYRICLENS_TRANSCRIBE_YOUTUBE': {
+        const apiKey = await getExtensionApiKey();
+        if (!apiKey) {
+          throw new Error('Add your Gemini API key in the LyricLens extension popup.');
+        }
+        const data = await transcribeYouTubeVideoInExtension({
+          apiKey,
+          videoId: String(message.videoId || ''),
+          targetLanguage: String(message.targetLanguage || 'English'),
+          trackTitle: message.trackTitle ? String(message.trackTitle) : undefined,
+        });
+        return { ok: true, data };
       }
 
       case 'LYRICLENS_SEARCH_LRC_MANUAL': {

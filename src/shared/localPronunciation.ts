@@ -62,18 +62,38 @@ export function buildInstantPronunciationMap(lines: LrcLine[]): {
   };
 }
 
+const CANTONESE_HINT_REGEX = /\b(cantonese|yue|jyutping|yale)\b|粤语|粵語|廣東話|广东话/i;
+const JYUTPING_PATTERN_REGEX = /(?:^|\s)[a-z]{1,6}[1-6](?:\s+[a-z]{1,6}[1-6]){1,}/i;
+
+export function isCantoneseLanguageHint(
+  detectedLanguage?: string,
+  pronunciationSystem?: string
+): boolean {
+  const combined = `${detectedLanguage ?? ''} ${pronunciationSystem ?? ''}`;
+  return CANTONESE_HINT_REGEX.test(combined);
+}
+
 /**
  * Post-annotation safeguard: if the original line is Mandarin Chinese (contains Hanzi and no
- * Kana/Hangul), always guarantee accurate tone-marked Pinyin even if the LLM omitted it,
- * echoed Hanzi back, or returned non-Pinyin phonetics.
+ * Kana/Hangul), guarantee accurate tone-marked Pinyin — while preserving Cantonese Jyutping
+ * verbatim when the track or line uses Cantonese pronunciation.
  */
 export function ensureReliablePronunciation(
   original: string,
   modelPronunciation: string | undefined,
-  fallbackLocal?: string
+  fallbackLocal?: string,
+  options?: { detectedLanguage?: string; pronunciationSystem?: string }
 ): string {
-  const localPinyin = fallbackLocal || generateLocalPinyinLine(original);
   const candidate = (modelPronunciation ?? '').trim();
+  const isCantonese =
+    isCantoneseLanguageHint(options?.detectedLanguage, options?.pronunciationSystem) ||
+    JYUTPING_PATTERN_REGEX.test(candidate);
+
+  if (isCantonese && candidate && !HANZI_REGEX.test(candidate) && /[a-zA-Z]/.test(candidate)) {
+    return candidate;
+  }
+
+  const localPinyin = fallbackLocal || generateLocalPinyinLine(original);
 
   if (localPinyin) {
     // If model returned blank, echoed Hanzi back, or lacked Latin/tone Pinyin, use exact local Pinyin

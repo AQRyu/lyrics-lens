@@ -15,7 +15,13 @@ const CREDIT_LINE_REGEX =
   /^(trình\s*bày|ca\s*sĩ|sáng\s*tác|lời\s*việt|vietsub|sub|translator|edit|timing|encode|作词|作曲|编曲|演唱|制作人|混音|母带|和声|吉他|录音|监制|词\s*[:：]|曲\s*[:：]|[-—–_·•\s]+$)/i;
 
 const CJK_BOILERPLATE_REGEX =
-  /(動態歌詞|动态歌词|歌詞版|歌词版|純享版|纯享版|完整版|高清|無損|无损|現場版|现场版|官方|高音質|高音质|抖音|快手|熱歌|热歌|鈴聲|铃声|伴奏|翻唱|試聽|试听|音樂|音乐|lyrics?|mv|hd|4k|tiktok|douyin|vietsub|engsub|pinyin|karaoke|official)/i;
+  /(動態歌詞|动态歌词|歌詞版|歌词版|純享版|纯享版|完整版|高清|無損|无损|現場版|现场版|官方|高音質|高音质|抖音|快手|熱歌|热歌|鈴聲|铃声|伴奏|翻唱|試聽|试听|音樂|音乐|合唱版|合聲版|合声版|純音樂|纯音乐|鋼琴版|钢琴版|lyrics?|mv|hd|4k|tiktok|douyin|vietsub|engsub|pinyin|karaoke|official)/i;
+
+const CUSTOM_ARRANGEMENT_TITLE_REGEX =
+  /(#?ai\s*cover\b|thanh\s*âm\s*huyễn\s*hóa\s*từ\s*ai|\bmashup\b|\bmedley\b|\bliên\s*khúc\b|串烧|串燒|\bhợp\s*xướng\b|合唱版|\bsped\s*up\b|\bslowed\b|\bnightcore\b|\bdj\s*remix\b|\b8d\s*audio\b|\bremix\b|\bcover\s*by\b)/i;
+
+const MULTI_ORIGINAL_SONG_DESC_REGEX =
+  /(?:nguyên\s*khúc|original\s*songs?|bài\s*hát\s*gốc|原曲)\s*[:：][^\n]*\+[^\n]*/i;
 
 const METADATA_LABEL_PREFIX_REGEX =
   /^(?:chinese|mandarin|japanese|korean|original(?:\s+title)?|song(?:\s+name)?|title|track|artist|singer|performer|ost|tên\s*gốc|tên\s*bài\s*hát|bài\s*hát|ca\s*sĩ|trình\s*bày|nhạc|原唱|歌名|曲名|歌曲|原曲|歌手|演唱)\s*[:：]\s*/i;
@@ -60,6 +66,39 @@ export function isSubtitledForeignUpload(rawTitle: string, descriptionText = '')
 }
 
 /**
+ * Detects whether a YouTube music video is a custom AI cover, choir arrangement, mashup,
+ * or heavily altered remix whose actual sung lyrics/timing will diverge from any studio LRC.
+ */
+export function isCustomArrangementOrMashup(
+  rawTitle: string,
+  descriptionText = ''
+): { isCustom: boolean; reason?: string } {
+  const titleMatch = rawTitle.match(CUSTOM_ARRANGEMENT_TITLE_REGEX);
+  if (titleMatch) {
+    return {
+      isCustom: true,
+      reason: `Detected custom arrangement/cover ("${titleMatch[0].trim()}") — using direct AI video transcription for accurate lyrics & sync.`,
+    };
+  }
+  const descSlice = descriptionText.slice(0, 1200);
+  if (MULTI_ORIGINAL_SONG_DESC_REGEX.test(descSlice)) {
+    return {
+      isCustom: true,
+      reason:
+        'Detected multi-song mashup in video description — using direct AI video transcription for exact bilingual/mashup lyrics.',
+    };
+  }
+  const descAiMatch = descSlice.match(/(#ai\s*cover\b|thanh\s*âm\s*huyễn\s*hóa\s*từ\s*ai|\bmashup\b|合唱版)/i);
+  if (descAiMatch) {
+    return {
+      isCustom: true,
+      reason: `Detected custom AI cover/arrangement ("${descAiMatch[0].trim()}") — using direct AI video transcription.`,
+    };
+  }
+  return { isCustom: false };
+}
+
+/**
  * Extracts native-script (Chinese / Japanese / Korean) song title & artist query candidates
  * from a YouTube title or description text at zero API cost.
  */
@@ -96,15 +135,14 @@ export function extractNativeQueriesFromText(text: string): {
     for (const seg of segments) {
       if (!hasNativeAsianScript(seg)) continue;
 
-      const bracketMatch = seg.match(/[《「『【]([^》」』】]{2,36})[》」』】]/);
-      if (
-        bracketMatch &&
-        hasNativeAsianScript(bracketMatch[1]) &&
-        !CJK_BOILERPLATE_REGEX.test(bracketMatch[1])
-      ) {
-        const inner = bracketMatch[1].trim();
-        originalTitle ??= inner;
-        nativeQueries.push(inner);
+      // Extract native CJK/Kana/Hangul titles wrapped in quotes/brackets/parentheses, e.g. "(幸而)" or "《我借人间二两墨》"
+      const parenMatches = seg.matchAll(/[《「『【(（]([^》」』】)）]{1,36})[》」』】)）]/g);
+      for (const pm of parenMatches) {
+        const inner = pm[1].trim();
+        if (inner && hasNativeAsianScript(inner) && !CJK_BOILERPLATE_REGEX.test(inner)) {
+          originalTitle ??= inner;
+          nativeQueries.push(inner);
+        }
       }
 
       const dashParts = seg
@@ -119,7 +157,7 @@ export function extractNativeQueriesFromText(text: string): {
         if (p0Native && p1Native) {
           const clean0 = stripMetadataLabelPrefix(dashParts[0]);
           const clean1 = stripMetadataLabelPrefix(dashParts[1])
-            .split(/[,，、&x×]/i)[0]
+            .split(/[,，、&×]|\s+x\s+/i)[0]
             .trim();
           const minOk0 = clean0.length >= 2 || (clean0.length === 1 && hasNativeAsianScript(clean0));
           const minOk1 = clean1.length >= 2 || (clean1.length === 1 && hasNativeAsianScript(clean1));
@@ -149,7 +187,7 @@ export function extractNativeQueriesFromText(text: string): {
         } else if (p0Native) {
           const cleanSong = stripMetadataLabelPrefix(dashParts[0]);
           const cleanArtist = stripMetadataLabelPrefix(dashParts[1])
-            .split(/[,，、&x×]/i)[0]
+            .split(/[,，、&×]|\s+x\s+/i)[0]
             .trim();
           const songOk = cleanSong.length >= 2 || (cleanSong.length === 1 && hasNativeAsianScript(cleanSong));
           if (songOk && cleanSong.length <= 42) {
@@ -490,6 +528,7 @@ export function isStaleNonNativeCachedTrack(
   descriptionText = ''
 ): boolean {
   if (track.source !== 'lrc') return false;
+  if (track.isInstrumental || track.provider === 'youtube-ai') return false;
   if (!isSubtitledForeignUpload(rawTitle, descriptionText)) return false;
 
   const combinedOriginal = track.lines.map((l) => l.original).join('');

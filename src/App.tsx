@@ -24,6 +24,7 @@ import {
 import {
   buildInstantPronunciationMap,
   ensureReliablePronunciation,
+  isCantoneseLanguageHint,
   isChineseLyrics,
 } from './shared/localPronunciation.ts';
 import { isStaleNonNativeCachedTrack } from './shared/lrcMatcher.ts';
@@ -33,6 +34,7 @@ import {
   lookupLrclibTrack,
   lookupWordBreakdown,
   searchLrclib,
+  transcribeYouTubeVideoStream,
 } from './services/apiClient.ts';
 import {
   clearAllCachedTracks,
@@ -56,7 +58,7 @@ import { ExtensionGuideView } from './components/ExtensionGuideView.tsx';
 type ActiveTab = 'studio' | 'transcript' | 'extension';
 
 const INITIAL_TEST_YOUTUBE_URL =
-  'https://www.youtube.com/watch?v=0LlyohVmXMA&list=RD0LlyohVmXMA&start_radio=1';
+  'https://www.youtube.com/watch?v=mox25jqFzAQ';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
@@ -348,16 +350,22 @@ export default function App() {
 
         if (mySeq !== annotationSeqRef.current) return;
 
+        const isCantonese = isCantoneseLanguageHint(
+          response.detectedLanguage,
+          response.pronunciationSystem
+        );
+        const isMandarin = !isCantonese && chineseTrack;
+
         const annotatedTrack: AnnotatedTrack = {
           cacheKey: buildCacheKey(params.videoId, params.targetLanguage),
           videoId: params.videoId,
           title: params.title,
           artist: params.artist,
           source: 'lrc',
-          detectedLanguage: chineseTrack
+          detectedLanguage: isMandarin
             ? 'Mandarin Chinese'
             : response.detectedLanguage || instantPron.detectedLanguage,
-          pronunciationSystem: chineseTrack
+          pronunciationSystem: isMandarin
             ? 'Tone-marked Pinyin'
             : response.pronunciationSystem || instantPron.pronunciationSystem,
           targetLanguage: params.targetLanguage,
@@ -380,7 +388,11 @@ export default function App() {
             pronunciation: ensureReliablePronunciation(
               line.original,
               line.pronunciation,
-              instantPron.byIndex[index]
+              isCantonese ? undefined : instantPron.byIndex[index],
+              {
+                detectedLanguage: response.detectedLanguage,
+                pronunciationSystem: response.pronunciationSystem,
+              }
             ),
             translation: line.translation,
             isFinal: true,
@@ -485,6 +497,159 @@ export default function App() {
     [durationMs, notify, runBatchAnnotation]
   );
 
+  // Stage 3 Automatic Fallback: Direct Gemini multimodal YouTube video transcription + pronunciation + translation
+  const runYouTubeAiTranscription = useCallback(
+    async (params: {
+      videoId: string;
+      title: string;
+      authorName?: string;
+      targetLanguage: string;
+      reason?: string;
+      model?: string;
+    }) => {
+      annotationAbortRef.current?.abort();
+      const controller = new AbortController();
+      annotationAbortRef.current = controller;
+      const mySeq = ++annotationSeqRef.current;
+      const canonicalId = `yt:${params.videoId}`;
+      const requestedModel = params.model || prefs.modelPreference || 'auto';
+
+      setMode('lrc');
+      setErrorMessage(null);
+      setNoNativeMatchReason(undefined);
+      setActiveTrack(null);
+      setWasFromCache(false);
+      setIsAnnotating(true);
+      setLoadingLabel(
+        params.reason
+          ? 'Custom cover/mashup detected — transcribing YouTube video with Gemini...'
+          : 'No database LRC found — transcribing YouTube video with Gemini...'
+      );
+
+      pushDebugLog({
+        id: `yt-ai-start-${Date.now()}`,
+        ts: Date.now(),
+        stage: 'gemini',
+        level: 'info',
+        message: `Starting automatic Gemini multimodal transcription for yt:${params.videoId}`,
+        detail: params.reason || `Target: ${params.targetLanguage}`,
+      });
+
+      try {
+        const response = await transcribeYouTubeVideoStream({
+          videoId: params.videoId,
+          targetLanguage: params.targetLanguage,
+          trackTitle: params.title,
+          model: requestedModel,
+          signal: controller.signal,
+          onProgress: (info) => {
+            if (mySeq !== annotationSeqRef.current) return;
+            const secLabel =
+              typeof info.elapsedSec === 'number' && info.elapsedSec > 0
+                ? ` (${info.elapsedSec}s)`
+                : '';
+            const modelTag = info.model || 'gemini-helium';
+            const verb = info.stage === 'failover' ? 'Failing over to' : 'Transcribing video with';
+            setLoadingLabel(
+              `${verb} ${modelTag} → ${params.targetLanguage}${secLabel}...`
+            );
+          },
+        });
+
+        if (mySeq !== annotationSeqRef.current) return;
+
+        if (response.durationSec && response.durationSec > 0) {
+          setDurationMs(response.durationSec * 1000);
+        }
+
+        const annotatedLines: AnnotatedLine[] = response.lines.map((line, index) => ({
+          id: `${canonicalId}-ytai-${index}-${line.startTimeMs}`,
+          startTimeMs: line.startTimeMs,
+          original: line.original,
+          pronunciation: line.pronunciation,
+          translation: line.translation,
+          isFinal: true,
+        }));
+
+        const track: AnnotatedTrack = {
+          cacheKey: buildCacheKey(canonicalId, params.targetLanguage),
+          videoId: canonicalId,
+          title: params.title || `YouTube Video (${params.videoId})`,
+          artist: params.authorName || 'YouTube AI Transcription',
+          source: 'lrc',
+          provider: 'youtube-ai',
+          detectedLanguage: response.detectedLanguage,
+          pronunciationSystem: response.pronunciationSystem,
+          targetLanguage: params.targetLanguage,
+          usedModel: response.usedModel,
+          offsetMs: 0,
+          displayLayers: getSongDisplayLayers(canonicalId) ?? {
+            showOriginal: prefs.showOriginal,
+            showPronunciation: prefs.showPronunciation,
+            showTranslation: prefs.showTranslation,
+          },
+          durationSec: response.durationSec,
+          isTimingEstimated: false,
+          isInstrumental: response.isInstrumental,
+          cachedAt: Date.now(),
+          lines: annotatedLines,
+        };
+
+        saveCachedTrack(track);
+        setActiveTrack(track);
+        setCurrentParsedLines(
+          annotatedLines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
+        );
+        setCachedTracks(listCachedTracks());
+        setPrefs((prev) => ({ ...prev, offsetMs: 0 }));
+
+        pushDebugLog({
+          id: `yt-ai-done-${Date.now()}`,
+          ts: Date.now(),
+          stage: 'gemini',
+          level: 'success',
+          message: response.isInstrumental
+            ? 'Detected instrumental track (no singing vocals) — cached'
+            : `AI transcribed ${annotatedLines.length} synced lines (${response.detectedLanguage})`,
+          detail: response.usedModel || 'gemini-helium',
+        });
+
+        notify(
+          response.isInstrumental
+            ? 'Instrumental track detected (no vocals) — saved to cache'
+            : `AI transcribed ${annotatedLines.length} synced lines (${response.detectedLanguage}) & saved to cache`
+        );
+      } catch (err) {
+        if (controller.signal.aborted || mySeq !== annotationSeqRef.current) {
+          return;
+        }
+        const msg =
+          err instanceof Error ? err.message : 'AI YouTube video transcription failed.';
+        setErrorMessage(msg);
+        pushDebugLog({
+          id: `yt-ai-err-${Date.now()}`,
+          ts: Date.now(),
+          stage: 'gemini',
+          level: 'error',
+          message: msg,
+        });
+      } finally {
+        if (mySeq === annotationSeqRef.current) {
+          setIsAnnotating(false);
+          setLoadingLabel('');
+        }
+      }
+    },
+    [
+      prefs.modelPreference,
+      prefs.showOriginal,
+      prefs.showPronunciation,
+      prefs.showTranslation,
+      pushDebugLog,
+      notify,
+    ]
+  );
+
   // Fetch & annotate a specific YouTube song by videoId + title (checks per-song cache first)
   const fetchLyricsForYouTubeSong = useCallback(
     async (
@@ -511,7 +676,11 @@ export default function App() {
             offsetMs: cached.offsetMs ?? 0,
             ...layers,
           }));
-          notify(`Restored saved lyrics for "${cached.title}" (0 API calls)`);
+          notify(
+            cached.isInstrumental
+              ? `Restored Instrumental status for "${cached.title}" (0 API calls)`
+              : `Restored saved lyrics for "${cached.title}" (0 API calls)`
+          );
           return;
         }
       }
@@ -524,10 +693,12 @@ export default function App() {
 
       try {
         let resolvedTitle = title;
+        let resolvedAuthor = activeYouTube?.authorName || '';
         if (!resolvedTitle) {
           try {
             const meta = await fetchYouTubeOembed(videoId);
             resolvedTitle = meta.title;
+            resolvedAuthor = meta.authorName;
             setTitleInput(meta.title);
             setActiveYouTube((prev) =>
               prev && prev.videoId === videoId
@@ -540,14 +711,21 @@ export default function App() {
         }
 
         const cleaned = cleanVideoTitle(resolvedTitle || videoId);
-        const { match, candidates, resolvedMeta, noNativeSyncedReason, trace } =
-          await lookupLrclibTrack({
-            trackName: cleaned.title || resolvedTitle || videoId,
-            artistName: cleaned.artist || undefined,
-            query: cleaned.query,
-            rawTitle: resolvedTitle || videoId,
-            videoId,
-          });
+        const {
+          match,
+          candidates,
+          resolvedMeta,
+          noNativeSyncedReason,
+          recommendAiVideo,
+          customArrangementReason,
+          trace,
+        } = await lookupLrclibTrack({
+          trackName: cleaned.title || resolvedTitle || videoId,
+          artistName: cleaned.artist || undefined,
+          query: cleaned.query,
+          rawTitle: resolvedTitle || videoId,
+          videoId,
+        });
 
         if (Array.isArray(trace)) {
           for (const msg of trace) {
@@ -584,11 +762,21 @@ export default function App() {
               : undefined,
             { forceRefresh: Boolean(options?.forceFetch) }
           );
+        } else if (recommendAiVideo) {
+          setIsSearchingLrc(false);
+          await runYouTubeAiTranscription({
+            videoId,
+            title: resolvedTitle || videoId,
+            authorName: resolvedAuthor,
+            targetLanguage: targetLang,
+            reason: customArrangementReason || noNativeSyncedReason,
+          });
+          return;
         } else {
           setActiveTrack(null);
           setNoNativeMatchReason(
             noNativeSyncedReason ||
-              'No native-language synced LRC found on LRCLIB, Kugou, or NetEase for this video. Start Live Listening or open Matches to search manually.'
+              'No native-language synced LRC found on LRCLIB, Kugou, or NetEase for this video. Click AI Transcribe Video or Start Live Listening.'
           );
           pushDebugLog({
             id: `lrc-miss-${Date.now()}`,
@@ -613,7 +801,14 @@ export default function App() {
         setLoadingLabel('');
       }
     },
-    [applyLrclibMatch, notify, pushDebugLog]
+    [
+      activeYouTube?.authorName,
+      applyLrclibMatch,
+      notify,
+      pushDebugLog,
+      resolveDisplayLayersForSong,
+      runYouTubeAiTranscription,
+    ]
   );
 
   const handleLoadYouTubeUrl = useCallback(
@@ -836,6 +1031,8 @@ export default function App() {
           artist: activeTrack?.artist || activeSample?.artist || artistInput,
           lines: currentParsedLines,
           targetLanguage: nextLang,
+          provider: activeTrack?.provider,
+          durationSec: activeTrack?.durationSec,
         });
       }
     },
@@ -1324,6 +1521,16 @@ export default function App() {
       onLookupWord: handleLookupWord,
       onClearDebugLogs: clearDebugLogs,
       onStartLiveMode: () => void handleStartLive(),
+      onTranscribeYouTubeVideo:
+        mode === 'lrc' && activeYouTube
+          ? () =>
+              void runYouTubeAiTranscription({
+                videoId: activeYouTube.videoId,
+                title: activeYouTube.title || titleInput,
+                authorName: activeYouTube.authorName,
+                targetLanguage: prefs.targetLanguage,
+              })
+          : undefined,
       onCopySuccess: notify,
       onClose: () => setOverlayVisible(false),
     }),
@@ -1337,6 +1544,7 @@ export default function App() {
       prefs.targetLanguage,
       currentParsedLines,
       runBatchAnnotation,
+      runYouTubeAiTranscription,
       currentVideoId,
       activeTrack,
       titleInput,

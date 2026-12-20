@@ -261,3 +261,134 @@ export function buildLiveAudioChunkSystemInstruction(targetLanguage: string): st
   ].join('\n');
 }
 
+/**
+ * Ordered model chain for full-song YouTube multimodal video transcription:
+ * Prefers gemini-helium (thinkingLevel: 'low') for high Cantonese/bilingual vocal + visual accuracy,
+ * failing over to gemini-3.5-flash-lite and gemini-4-hydrogen on quota or transient errors.
+ */
+export function getYouTubeTranscriptionModelChain(preferred?: string): AnnotationModelSpec[] {
+  const heliumSpec: AnnotationModelSpec = {
+    id: 'gemini-helium',
+    label: 'Gemini 4 Flash (Helium)',
+    badge: 'High-accuracy Video',
+    thinkingLevel: 'low',
+  };
+  const liteSpec = ANNOTATION_MODELS[0];
+  const hydrogenSpec = ANNOTATION_MODELS[2];
+  const defaultOrder: AnnotationModelSpec[] = [heliumSpec, liteSpec, hydrogenSpec];
+
+  if (!preferred || preferred === 'auto') {
+    return defaultOrder;
+  }
+  const chosen = defaultOrder.find((m) => m.id === preferred);
+  if (!chosen) return defaultOrder;
+  return [chosen, ...defaultOrder.filter((m) => m.id !== chosen.id)];
+}
+
+export const YOUTUBE_VIDEO_TRANSCRIPTION_SCHEMA = {
+  type: 'object',
+  properties: {
+    isInstrumental: {
+      type: 'boolean',
+      description:
+        'True ONLY when the entire video contains instrumental music, ambient sound, or no human singing lyrics.',
+    },
+    detectedLanguage: {
+      type: 'string',
+      description:
+        'Primary language(s) sung in the video (e.g., "Mandarin Chinese", "Cantonese", "Cantonese, Vietnamese", "Japanese", "Korean"). Use "Instrumental" if no singing vocals exist.',
+    },
+    pronunciationSystem: {
+      type: 'string',
+      description:
+        'Pronunciation guide used (e.g., "Tone-marked Pinyin", "Jyutping", "Hepburn Romaji", "Revised Romanization", "None").',
+    },
+    durationSec: {
+      type: 'integer',
+      description: 'Approximate total duration of the video in whole seconds.',
+    },
+    lines: {
+      type: 'array',
+      description:
+        'Every distinct sung lyric line across the ENTIRE song from start to finish in strict chronological order. Empty array ONLY if isInstrumental is true.',
+      items: {
+        type: 'object',
+        properties: {
+          timestamp: {
+            type: 'string',
+            description:
+              'Exact start time of this sung line in strict MM:SS format (e.g. "00:23", "01:56", "03:24"). Never use decimal minutes.',
+          },
+          original: {
+            type: 'string',
+            description:
+              'Exact sung lyric text in its native script for that line (e.g., Chinese characters for Mandarin/Cantonese, Vietnamese with diacritics for Vietnamese, Japanese Kanji/Kana for Japanese, Hangul for Korean).',
+          },
+          pronunciation: {
+            type: 'string',
+            description:
+              'Accurate pronunciation guide for non-Latin scripts: Jyutping with tone numbers for Cantonese (e.g., "dong1 tin1 san1 tai2 tip3 gan6"), tone-marked Pinyin for Mandarin Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean. Leave empty string "" for Latin-script lines like Vietnamese or English.',
+          },
+          translation: {
+            type: 'string',
+            description:
+              'Natural, poetic, faithful translation into the requested target language. If the line is already in the target language, keep a clean concise meaning or leave empty only if identical.',
+          },
+        },
+        required: ['timestamp', 'original', 'pronunciation', 'translation'],
+      },
+    },
+  },
+  required: ['isInstrumental', 'detectedLanguage', 'pronunciationSystem', 'lines'],
+} as const;
+
+export function buildYouTubeVideoTranscriptionSystemInstruction(targetLanguage: string): string {
+  return [
+    'You are LyricLens, an expert multimodal singing-voice transcriber, phonetics specialist, and lyric translator.',
+    'Analyze the attached YouTube music video (both audio vocals and any burned-in on-screen lyrics to verify exact characters/spelling).',
+    'Rules:',
+    '1. If the entire track is purely instrumental / BGM with NO human singing vocals, return {"isInstrumental":true,"detectedLanguage":"Instrumental","pronunciationSystem":"None","lines":[]}.',
+    '2. Otherwise, set isInstrumental: false and transcribe EVERY distinct sung lyric line across the ENTIRE song from 00:00 to the end in strict chronological order.',
+    '3. ALWAYS format each line timestamp as strict "MM:SS" (e.g. "00:23", "01:56", "03:24") matching the exact moment singing begins for that line.',
+    '4. For bilingual or mashup songs (e.g. Cantonese + Vietnamese, Mandarin + English), preserve the exact sung language on EVERY line — never force one language over another.',
+    '5. Pronunciation accuracy:',
+    '   - Cantonese: ALWAYS output accurate Jyutping with tone numbers (e.g. "dong1 tin1 san1 tai2 tip3 gan6") and include "Cantonese" in detectedLanguage and "Jyutping" in pronunciationSystem.',
+    '   - Mandarin Chinese: ALWAYS output tone-marked Pinyin (e.g. "yuè guāng sǎ zài jiē tóu").',
+    '   - Japanese: Hepburn Romaji. Korean: Revised Romanization.',
+    '   - Latin-script lines (Vietnamese, English, Spanish, French, etc.): leave pronunciation as empty string "".',
+    `6. Translate EVERY line naturally and faithfully into ${targetLanguage}.`,
+    '7. Exclude intro credits, channel promos, and subscriber text — include only actual sung lyrics.',
+  ].join('\n');
+}
+
+/**
+ * Parses strict "MM:SS", "HH:MM:SS", or "MM:SS.xx" timestamp strings into milliseconds.
+ */
+export function parseMmSsTimestampToMs(raw: string | number | undefined): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.round(raw * 1000);
+  }
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/^\[|\]$/g, '');
+  if (!cleaned) return 0;
+
+  const parts = cleaned.split(':');
+  if (parts.length === 2) {
+    const mins = parseInt(parts[0], 10);
+    const secs = parseFloat(parts[1]);
+    if (Number.isFinite(mins) && Number.isFinite(secs) && mins >= 0 && secs >= 0) {
+      return Math.round((mins * 60 + secs) * 1000);
+    }
+  } else if (parts.length === 3) {
+    const hrs = parseInt(parts[0], 10);
+    const mins = parseInt(parts[1], 10);
+    const secs = parseFloat(parts[2]);
+    if (Number.isFinite(hrs) && Number.isFinite(mins) && Number.isFinite(secs)) {
+      return Math.round((hrs * 3600 + mins * 60 + secs) * 1000);
+    }
+  }
+  const asNum = parseFloat(cleaned);
+  return Number.isFinite(asNum) && asNum >= 0 ? Math.round(asNum * 1000) : 0;
+}
+

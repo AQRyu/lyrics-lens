@@ -8,6 +8,7 @@ import {
 import {
   buildInstantPronunciationMap,
   ensureReliablePronunciation,
+  isCantoneseLanguageHint,
   isChineseLyrics,
 } from '../src/shared/localPronunciation.ts';
 import { isStaleNonNativeCachedTrack } from '../src/shared/lrcMatcher.ts';
@@ -22,6 +23,7 @@ import {
   type PipelineMode,
   type TrackDisplayLayers,
   type WordBreakdown,
+  type YouTubeTranscriptionResponse,
 } from '../src/shared/types.ts';
 import {
   getCachedExtensionTrack,
@@ -96,6 +98,19 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
     if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
     return undefined;
+  }
+
+  function getYouTubeVideoIdFromPage(): string | null {
+    try {
+      const url = new URL(window.location.href);
+      if (url.hostname.includes('youtube.com')) {
+        const v = url.searchParams.get('v');
+        if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+      }
+    } catch {
+      // Ignore
+    }
+    return null;
   }
 
   function getCanonicalVideoId(): string {
@@ -371,6 +386,12 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       throw new Error(batchRes?.error || 'Gemini batch annotation failed.');
     }
 
+    const isCantonese = isCantoneseLanguageHint(
+      batchRes.data.detectedLanguage,
+      batchRes.data.pronunciationSystem
+    );
+    const isMandarin = !isCantonese && chineseTrack;
+
     const track: AnnotatedTrack = {
       cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
       videoId,
@@ -378,10 +399,10 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       artist: match.artistName,
       source: 'lrc',
       provider: match.provider || 'lrclib',
-      detectedLanguage: chineseTrack
+      detectedLanguage: isMandarin
         ? 'Mandarin Chinese'
         : batchRes.data.detectedLanguage || instantPron.detectedLanguage,
-      pronunciationSystem: chineseTrack
+      pronunciationSystem: isMandarin
         ? 'Tone-marked Pinyin'
         : batchRes.data.pronunciationSystem || instantPron.pronunciationSystem,
       targetLanguage: prefs.targetLanguage,
@@ -407,7 +428,11 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
           pronunciation: ensureReliablePronunciation(
             l.original,
             l.pronunciation,
-            instantPron.byIndex[i]
+            isCantonese ? undefined : instantPron.byIndex[i],
+            {
+              detectedLanguage: batchRes.data.detectedLanguage,
+              pronunciationSystem: batchRes.data.pronunciationSystem,
+            }
           ),
           translation: l.translation,
           isFinal: true,
@@ -463,6 +488,116 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     return 'restored';
   }
 
+  async function runYouTubeAiTranscriptionInContent(
+    ytVideoId: string,
+    canonicalId: string,
+    mySeq: number,
+    reason?: string
+  ): Promise<void> {
+    mode = 'lrc';
+    errorMsg = null;
+    noNativeMatchReason = undefined;
+    activeTrack = null;
+    wasFromCache = false;
+    isLoading = true;
+    const startedAt = Date.now();
+    loadingLabel = reason
+      ? 'Custom cover/mashup detected — transcribing YouTube video with Gemini...'
+      : 'No database LRC found — transcribing YouTube video with Gemini...';
+    renderOverlay();
+
+    pushDebugLog(
+      'gemini',
+      'info',
+      `Starting automatic Gemini video transcription for yt:${ytVideoId}`,
+      reason || `Target: ${prefs.targetLanguage}`
+    );
+
+    const progressTimer = window.setInterval(() => {
+      if (mySeq !== pipelineSeq || !isLoading) return;
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      loadingLabel = `Transcribing YouTube video with Gemini → ${prefs.targetLanguage} (${elapsedSec}s)...`;
+      renderOverlay();
+    }, 2000);
+
+    try {
+      const pageTitle = extractPageVideoTitle();
+      const res = await chrome.runtime.sendMessage({
+        type: 'LYRICLENS_TRANSCRIBE_YOUTUBE',
+        videoId: ytVideoId,
+        targetLanguage: prefs.targetLanguage,
+        trackTitle: pageTitle,
+      });
+
+      if (mySeq !== pipelineSeq) return;
+
+      if (!res?.ok || !res.data) {
+        throw new Error(res?.error || 'Gemini YouTube video transcription failed.');
+      }
+
+      const data = res.data as YouTubeTranscriptionResponse;
+      const track: AnnotatedTrack = {
+        cacheKey: buildCacheKey(canonicalId, prefs.targetLanguage),
+        videoId: canonicalId,
+        title: pageTitle || `YouTube Video (${ytVideoId})`,
+        artist: 'YouTube AI Transcription',
+        source: 'lrc',
+        provider: 'youtube-ai',
+        detectedLanguage: data.detectedLanguage,
+        pronunciationSystem: data.pronunciationSystem,
+        targetLanguage: prefs.targetLanguage,
+        usedModel: data.usedModel,
+        offsetMs: 0,
+        displayLayers: {
+          showOriginal: prefs.showOriginal,
+          showPronunciation: prefs.showPronunciation,
+          showTranslation: prefs.showTranslation,
+        },
+        durationSec: data.durationSec,
+        isTimingEstimated: false,
+        isInstrumental: data.isInstrumental,
+        cachedAt: Date.now(),
+        lines: data.lines.map((l, i) => ({
+          id: `${canonicalId}-ytai-${i}-${l.startTimeMs}`,
+          startTimeMs: l.startTimeMs,
+          original: l.original,
+          pronunciation: l.pronunciation,
+          translation: l.translation,
+          isFinal: true,
+        })),
+      };
+
+      prefs = { ...prefs, offsetMs: 0 };
+      void saveExtensionOverlayPrefs({ offsetMs: 0 });
+      await saveCachedExtensionTrack(track);
+
+      activeTrack = track;
+      currentRawLinesCount = track.lines.length;
+      wasFromCache = false;
+      isLoading = false;
+      loadingLabel = '';
+
+      pushDebugLog(
+        'gemini',
+        'success',
+        track.isInstrumental
+          ? 'Detected instrumental track (no vocals) — cached'
+          : `AI transcribed ${track.lines.length} synced lines (${track.detectedLanguage})`,
+        track.usedModel || 'gemini-helium'
+      );
+      renderOverlay();
+    } catch (err) {
+      if (mySeq !== pipelineSeq) return;
+      isLoading = false;
+      loadingLabel = '';
+      errorMsg = err instanceof Error ? err.message : String(err);
+      pushDebugLog('gemini', 'error', errorMsg);
+      renderOverlay();
+    } finally {
+      window.clearInterval(progressTimer);
+    }
+  }
+
   async function runModeAPipeline(
     manualTitle?: string,
     manualArtist?: string,
@@ -473,6 +608,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     errorMsg = null;
     noNativeMatchReason = undefined;
     const videoId = getCanonicalVideoId();
+    const ytVideoId = getYouTubeVideoIdFromPage();
     currentCanonicalVideoId = videoId;
     const rawTitle = manualTitle || extractPageVideoTitle();
     const descriptionText = manualTitle ? '' : extractPageDescriptionText();
@@ -508,6 +644,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
         query: parsedTitle.query,
         rawTitle,
         descriptionText,
+        videoId: ytVideoId || undefined,
       });
 
       if (mySeq !== pipelineSeq) return;
@@ -521,12 +658,21 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       candidates = Array.isArray(lrcRes?.candidates) ? (lrcRes.candidates as LrclibTrack[]) : [];
 
       if (!lrcRes?.ok || (!lrcRes.match?.syncedLyrics && !lrcRes.match?.plainLyrics)) {
+        if (ytVideoId && lrcRes?.recommendAiVideo) {
+          await runYouTubeAiTranscriptionInContent(
+            ytVideoId,
+            videoId,
+            mySeq,
+            (lrcRes?.customArrangementReason || lrcRes?.noNativeSyncedReason) as string | undefined
+          );
+          return;
+        }
         isLoading = false;
         loadingLabel = '';
         activeTrack = null;
         noNativeMatchReason =
           (lrcRes?.noNativeSyncedReason as string | undefined) ||
-          'No native-language synced LRC found across LRCLIB / Kugou / NetEase. Start Live Audio Listening or search manually.';
+          'No native-language synced LRC found across LRCLIB / Kugou / NetEase. Click AI Transcribe Video or Start Live Listening.';
         pushDebugLog('lrc', 'warn', noNativeMatchReason);
         renderOverlay();
         return;
@@ -773,6 +919,18 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
               pushDebugLog('audio', 'error', errorMsg);
               renderOverlay();
             });
+        },
+        onTranscribeYouTubeVideo: () => {
+          const ytId = getYouTubeVideoIdFromPage();
+          if (!ytId) {
+            errorMsg = 'AI Video Transcription is available on YouTube watch pages.';
+            renderOverlay();
+            return;
+          }
+          const mySeq = ++pipelineSeq;
+          const canonicalId = getCanonicalVideoId();
+          currentCanonicalVideoId = canonicalId;
+          void runYouTubeAiTranscriptionInContent(ytId, canonicalId, mySeq);
         },
         onClose: () => {
           overlayVisible = false;

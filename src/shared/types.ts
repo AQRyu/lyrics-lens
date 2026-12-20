@@ -1,5 +1,5 @@
 export type PipelineMode = 'lrc' | 'live';
-export type LyricsProvider = 'lrclib' | 'kugou' | 'netease' | 'custom';
+export type LyricsProvider = 'lrclib' | 'kugou' | 'netease' | 'youtube-ai' | 'custom';
 export type OverlayViewMode = 'card' | 'subtitle';
 
 export interface LiveDebugLogEntry {
@@ -46,6 +46,20 @@ export interface BatchAnnotationResponse {
   }>;
 }
 
+export interface YouTubeTranscriptionResponse {
+  isInstrumental: boolean;
+  detectedLanguage: string;
+  pronunciationSystem: string;
+  durationSec?: number;
+  usedModel?: string;
+  lines: Array<{
+    startTimeMs: number;
+    original: string;
+    pronunciation: string;
+    translation: string;
+  }>;
+}
+
 export interface SingleLineAnnotationResponse {
   detectedLanguage: string;
   pronunciationSystem: string;
@@ -76,6 +90,7 @@ export interface AnnotatedTrack {
   lrclibId?: number;
   durationSec?: number;
   isTimingEstimated?: boolean;
+  isInstrumental?: boolean;
   lines: AnnotatedLine[];
   cachedAt: number;
 }

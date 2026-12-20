@@ -24661,9 +24661,19 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       byIndex: lines.map((line) => generateLocalPinyinLine(line.original))
     };
   }
-  function ensureReliablePronunciation(original, modelPronunciation, fallbackLocal) {
-    const localPinyin = fallbackLocal || generateLocalPinyinLine(original);
+  var CANTONESE_HINT_REGEX = /\b(cantonese|yue|jyutping|yale)\b|粤语|粵語|廣東話|广东话/i;
+  var JYUTPING_PATTERN_REGEX = /(?:^|\s)[a-z]{1,6}[1-6](?:\s+[a-z]{1,6}[1-6]){1,}/i;
+  function isCantoneseLanguageHint(detectedLanguage, pronunciationSystem) {
+    const combined = `${detectedLanguage ?? ""} ${pronunciationSystem ?? ""}`;
+    return CANTONESE_HINT_REGEX.test(combined);
+  }
+  function ensureReliablePronunciation(original, modelPronunciation, fallbackLocal, options) {
     const candidate = (modelPronunciation ?? "").trim();
+    const isCantonese = isCantoneseLanguageHint(options?.detectedLanguage, options?.pronunciationSystem) || JYUTPING_PATTERN_REGEX.test(candidate);
+    if (isCantonese && candidate && !HANZI_REGEX.test(candidate) && /[a-zA-Z]/.test(candidate)) {
+      return candidate;
+    }
+    const localPinyin = fallbackLocal || generateLocalPinyinLine(original);
     if (localPinyin) {
       if (!candidate || HANZI_REGEX.test(candidate) || !/[a-zA-Z]/.test(candidate)) {
         return localPinyin;
@@ -26278,10 +26288,38 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       if (!this.matchDrawerOpen) return;
       const list = this.manualCandidates ?? this.state.candidates ?? [];
       const currentId = this.state.track?.lrclibId;
-      const sig = `${this.isSearchingManual}:${currentId ?? ""}:${list.map((c) => c.id).join(",")}`;
+      const hasAiVideo = Boolean(this.callbacks.onTranscribeYouTubeVideo);
+      const sig = `${this.isSearchingManual}:${currentId ?? ""}:${hasAiVideo}:${this.state.track?.provider ?? ""}:${list.map((c) => c.id).join(",")}`;
       if (sig === this.lastDrawerSignature) return;
       this.lastDrawerSignature = sig;
       this.drawerListEl.textContent = "";
+      if (hasAiVideo) {
+        const aiRow = document.createElement("button");
+        aiRow.type = "button";
+        aiRow.className = "ll-match-item";
+        if (this.state.track?.provider === "youtube-ai") {
+          aiRow.dataset.current = "true";
+        }
+        const top = document.createElement("div");
+        top.className = "ll-match-top";
+        const title = document.createElement("span");
+        title.className = "ll-match-title";
+        title.style.color = "#FBBF24";
+        title.textContent = "AI Transcribe Full YouTube Video";
+        const meta = document.createElement("span");
+        meta.className = "ll-match-meta ll-match-meta-synced";
+        meta.textContent = "Gemini Multimodal \xB7 Synced";
+        top.append(title, meta);
+        const preview = document.createElement("div");
+        preview.className = "ll-match-preview";
+        preview.textContent = "Best for covers, mashups, remixes, bilingual tracks, or songs missing from LRCLIB / Kugou / NetEase.";
+        aiRow.append(top, preview);
+        aiRow.addEventListener("click", () => {
+          this.toggleMatchDrawer(false);
+          this.callbacks.onTranscribeYouTubeVideo?.();
+        });
+        this.drawerListEl.appendChild(aiRow);
+      }
       if (this.isSearchingManual) {
         const msg = document.createElement("div");
         msg.className = "ll-match-preview";
@@ -26473,17 +26511,23 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         metaParts.push(
           liveStatus === "listening" ? "Live Vocal Capture" : liveStatus === "reconnecting" ? "Reconnecting" : liveStatus === "connecting" ? "Connecting Audio" : "Live Mode"
         );
+      } else if (track?.isInstrumental) {
+        metaParts.push("Instrumental");
+        if (track.provider === "youtube-ai") metaParts.push("AI Video");
+        if (nextState.isSavedFromCache) metaParts.push("Saved");
       } else if (track?.detectedLanguage) {
         metaParts.push(track.detectedLanguage);
         if (track.provider && track.provider !== "custom") {
           metaParts.push(
-            track.provider === "kugou" ? "Kugou" : track.provider === "netease" ? "NetEase" : "LRCLIB"
+            track.provider === "youtube-ai" ? "AI Video" : track.provider === "kugou" ? "Kugou" : track.provider === "netease" ? "NetEase" : "LRCLIB"
           );
         }
         if (nextState.isSavedFromCache) metaParts.push("Saved");
       }
       this.metaEl.textContent = metaParts.join(" \xB7 ");
-      const showMatchTools = mode === "lrc" && Boolean(this.callbacks.onSelectCandidate || this.callbacks.onManualSearchLrclib);
+      const showMatchTools = mode === "lrc" && Boolean(
+        this.callbacks.onSelectCandidate || this.callbacks.onManualSearchLrclib || this.callbacks.onTranscribeYouTubeVideo
+      );
       this.matchesBtn.classList.toggle("ll-hidden", !showMatchTools || isSubtitleBar);
       const candCount = (this.manualCandidates ?? candidates ?? []).length;
       this.matchesBtn.textContent = candCount > 0 ? `Matches (${candCount})` : "Matches";
@@ -26544,9 +26588,55 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         this.bodyEl.appendChild(skel);
         return;
       }
+      if (track?.isInstrumental && lines.length === 0 && !error) {
+        const instSig = `instrumental:${track.videoId}:${Boolean(this.callbacks.onTranscribeYouTubeVideo)}`;
+        if (this.lastLinesSignature === instSig) return;
+        this.lastLinesSignature = instSig;
+        this.bodyEl.textContent = "";
+        const box = document.createElement("div");
+        box.className = "ll-empty";
+        const heading = document.createElement("div");
+        heading.style.color = "#F8FAFC";
+        heading.style.fontWeight = "600";
+        heading.style.marginBottom = "4px";
+        heading.textContent = "Instrumental track \xB7 No vocals detected";
+        box.appendChild(heading);
+        const sub = document.createElement("div");
+        sub.style.fontSize = "12px";
+        sub.style.color = "#94A0B8";
+        sub.textContent = "No sung lyrics were heard in this video. This result is cached so replays stay quiet.";
+        box.appendChild(sub);
+        const actions = document.createElement("div");
+        actions.className = "ll-empty-actions";
+        if (this.callbacks.onTranscribeYouTubeVideo) {
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "ll-btn-secondary";
+          retryBtn.textContent = "Retry AI Transcribe";
+          retryBtn.addEventListener("click", () => {
+            this.callbacks.onTranscribeYouTubeVideo?.();
+          });
+          actions.appendChild(retryBtn);
+        }
+        if (this.callbacks.onManualSearchLrclib || this.callbacks.onSelectCandidate) {
+          const searchBtn = document.createElement("button");
+          searchBtn.type = "button";
+          searchBtn.className = "ll-btn-secondary";
+          searchBtn.textContent = "Search Manually";
+          searchBtn.addEventListener("click", () => {
+            this.toggleMatchDrawer(true);
+          });
+          actions.appendChild(searchBtn);
+        }
+        if (actions.childElementCount > 0) {
+          box.appendChild(actions);
+        }
+        this.bodyEl.appendChild(box);
+        return;
+      }
       if ((error || nextState.noNativeMatchReason) && lines.length === 0) {
         const reasonText = nextState.noNativeMatchReason || error || "";
-        const errSig = `error:${reasonText}:${Boolean(this.callbacks.onStartLiveMode)}:${candCount}`;
+        const errSig = `error:${reasonText}:${Boolean(this.callbacks.onTranscribeYouTubeVideo)}:${Boolean(this.callbacks.onStartLiveMode)}:${candCount}`;
         if (this.lastLinesSignature === errSig) return;
         this.lastLinesSignature = errSig;
         this.bodyEl.textContent = "";
@@ -26557,10 +26647,20 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         box.appendChild(msg);
         const actions = document.createElement("div");
         actions.className = "ll-empty-actions";
+        if (this.callbacks.onTranscribeYouTubeVideo) {
+          const aiBtn = document.createElement("button");
+          aiBtn.type = "button";
+          aiBtn.className = "ll-btn-primary";
+          aiBtn.textContent = "AI Transcribe Video";
+          aiBtn.addEventListener("click", () => {
+            this.callbacks.onTranscribeYouTubeVideo?.();
+          });
+          actions.appendChild(aiBtn);
+        }
         if (this.callbacks.onStartLiveMode) {
           const liveBtn = document.createElement("button");
           liveBtn.type = "button";
-          liveBtn.className = "ll-btn-primary";
+          liveBtn.className = this.callbacks.onTranscribeYouTubeVideo ? "ll-btn-secondary" : "ll-btn-primary";
           liveBtn.textContent = "Start Live Listening";
           liveBtn.addEventListener("click", () => {
             this.callbacks.onStartLiveMode?.();
@@ -26584,7 +26684,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         return;
       }
       if (lines.length === 0 && !interimText) {
-        const emptySig = `empty:${nextState.emptyPrompt ?? ""}:${nextState.emptyActionLabel ?? ""}`;
+        const emptySig = `empty:${nextState.emptyPrompt ?? ""}:${nextState.emptyActionLabel ?? ""}:${Boolean(this.callbacks.onTranscribeYouTubeVideo)}`;
         if (this.lastLinesSignature === emptySig) return;
         this.lastLinesSignature = emptySig;
         this.bodyEl.textContent = "";
@@ -26604,6 +26704,16 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
             this.callbacks.onLoadCurrentSong?.();
           });
           actions.appendChild(btn);
+        }
+        if (mode === "lrc" && this.callbacks.onTranscribeYouTubeVideo) {
+          const aiBtn = document.createElement("button");
+          aiBtn.type = "button";
+          aiBtn.className = nextState.emptyActionLabel ? "ll-btn-secondary" : "ll-btn-primary";
+          aiBtn.textContent = "AI Transcribe Video";
+          aiBtn.addEventListener("click", () => {
+            this.callbacks.onTranscribeYouTubeVideo?.();
+          });
+          actions.appendChild(aiBtn);
         }
         if (mode === "lrc" && this.callbacks.onManualSearchLrclib) {
           const manualBtn = document.createElement("button");
@@ -26665,7 +26775,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       if (!line) {
         const idle = document.createElement("div");
         idle.className = "ll-translation";
-        idle.textContent = "Ready for lyrics";
+        idle.textContent = this.state.track?.isInstrumental ? "Instrumental track \xB7 No vocals" : "Ready for lyrics";
         this.collapsedEl.appendChild(idle);
         return;
       }
@@ -26902,6 +27012,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
   }
   function isStaleNonNativeCachedTrack(track, rawTitle, descriptionText = "") {
     if (track.source !== "lrc") return false;
+    if (track.isInstrumental || track.provider === "youtube-ai") return false;
     if (!isSubtitledForeignUpload(rawTitle, descriptionText)) return false;
     const combinedOriginal = track.lines.map((l) => l.original).join("");
     if (countNativeScriptChars(combinedOriginal) >= 6) {
@@ -27014,6 +27125,16 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1e3;
       if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1e3;
       return void 0;
+    }, getYouTubeVideoIdFromPage = function() {
+      try {
+        const url = new URL(window.location.href);
+        if (url.hostname.includes("youtube.com")) {
+          const v = url.searchParams.get("v");
+          if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+        }
+      } catch {
+      }
+      return null;
     }, getCanonicalVideoId = function() {
       try {
         const url = new URL(window.location.href);
@@ -27265,6 +27386,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       if (!batchRes?.ok || !batchRes.data) {
         throw new Error(batchRes?.error || "Gemini batch annotation failed.");
       }
+      const isCantonese = isCantoneseLanguageHint(
+        batchRes.data.detectedLanguage,
+        batchRes.data.pronunciationSystem
+      );
+      const isMandarin = !isCantonese && chineseTrack;
       const track = {
         cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
         videoId,
@@ -27272,8 +27398,8 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         artist: match.artistName,
         source: "lrc",
         provider: match.provider || "lrclib",
-        detectedLanguage: chineseTrack ? "Mandarin Chinese" : batchRes.data.detectedLanguage || instantPron.detectedLanguage,
-        pronunciationSystem: chineseTrack ? "Tone-marked Pinyin" : batchRes.data.pronunciationSystem || instantPron.pronunciationSystem,
+        detectedLanguage: isMandarin ? "Mandarin Chinese" : batchRes.data.detectedLanguage || instantPron.detectedLanguage,
+        pronunciationSystem: isMandarin ? "Tone-marked Pinyin" : batchRes.data.pronunciationSystem || instantPron.pronunciationSystem,
         targetLanguage: prefs.targetLanguage,
         usedModel: batchRes.data.usedModel,
         offsetMs: prefs.offsetMs,
@@ -27294,7 +27420,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
             pronunciation: ensureReliablePronunciation(
               l.original,
               l.pronunciation,
-              instantPron.byIndex[i]
+              isCantonese ? void 0 : instantPron.byIndex[i],
+              {
+                detectedLanguage: batchRes.data.detectedLanguage,
+                pronunciationSystem: batchRes.data.pronunciationSystem
+              }
             ),
             translation: l.translation,
             isFinal: true
@@ -27339,12 +27469,104 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       renderOverlay();
       return "restored";
     }
+    async function runYouTubeAiTranscriptionInContent(ytVideoId, canonicalId, mySeq, reason) {
+      mode = "lrc";
+      errorMsg = null;
+      noNativeMatchReason = void 0;
+      activeTrack = null;
+      wasFromCache = false;
+      isLoading = true;
+      const startedAt = Date.now();
+      loadingLabel = reason ? "Custom cover/mashup detected \u2014 transcribing YouTube video with Gemini..." : "No database LRC found \u2014 transcribing YouTube video with Gemini...";
+      renderOverlay();
+      pushDebugLog(
+        "gemini",
+        "info",
+        `Starting automatic Gemini video transcription for yt:${ytVideoId}`,
+        reason || `Target: ${prefs.targetLanguage}`
+      );
+      const progressTimer = window.setInterval(() => {
+        if (mySeq !== pipelineSeq || !isLoading) return;
+        const elapsedSec = Math.round((Date.now() - startedAt) / 1e3);
+        loadingLabel = `Transcribing YouTube video with Gemini \u2192 ${prefs.targetLanguage} (${elapsedSec}s)...`;
+        renderOverlay();
+      }, 2e3);
+      try {
+        const pageTitle = extractPageVideoTitle();
+        const res = await chrome.runtime.sendMessage({
+          type: "LYRICLENS_TRANSCRIBE_YOUTUBE",
+          videoId: ytVideoId,
+          targetLanguage: prefs.targetLanguage,
+          trackTitle: pageTitle
+        });
+        if (mySeq !== pipelineSeq) return;
+        if (!res?.ok || !res.data) {
+          throw new Error(res?.error || "Gemini YouTube video transcription failed.");
+        }
+        const data = res.data;
+        const track = {
+          cacheKey: buildCacheKey(canonicalId, prefs.targetLanguage),
+          videoId: canonicalId,
+          title: pageTitle || `YouTube Video (${ytVideoId})`,
+          artist: "YouTube AI Transcription",
+          source: "lrc",
+          provider: "youtube-ai",
+          detectedLanguage: data.detectedLanguage,
+          pronunciationSystem: data.pronunciationSystem,
+          targetLanguage: prefs.targetLanguage,
+          usedModel: data.usedModel,
+          offsetMs: 0,
+          displayLayers: {
+            showOriginal: prefs.showOriginal,
+            showPronunciation: prefs.showPronunciation,
+            showTranslation: prefs.showTranslation
+          },
+          durationSec: data.durationSec,
+          isTimingEstimated: false,
+          isInstrumental: data.isInstrumental,
+          cachedAt: Date.now(),
+          lines: data.lines.map((l, i) => ({
+            id: `${canonicalId}-ytai-${i}-${l.startTimeMs}`,
+            startTimeMs: l.startTimeMs,
+            original: l.original,
+            pronunciation: l.pronunciation,
+            translation: l.translation,
+            isFinal: true
+          }))
+        };
+        prefs = { ...prefs, offsetMs: 0 };
+        void saveExtensionOverlayPrefs({ offsetMs: 0 });
+        await saveCachedExtensionTrack(track);
+        activeTrack = track;
+        currentRawLinesCount = track.lines.length;
+        wasFromCache = false;
+        isLoading = false;
+        loadingLabel = "";
+        pushDebugLog(
+          "gemini",
+          "success",
+          track.isInstrumental ? "Detected instrumental track (no vocals) \u2014 cached" : `AI transcribed ${track.lines.length} synced lines (${track.detectedLanguage})`,
+          track.usedModel || "gemini-helium"
+        );
+        renderOverlay();
+      } catch (err) {
+        if (mySeq !== pipelineSeq) return;
+        isLoading = false;
+        loadingLabel = "";
+        errorMsg = err instanceof Error ? err.message : String(err);
+        pushDebugLog("gemini", "error", errorMsg);
+        renderOverlay();
+      } finally {
+        window.clearInterval(progressTimer);
+      }
+    }
     async function runModeAPipeline(manualTitle, manualArtist, options) {
       const mySeq = ++pipelineSeq;
       mode = "lrc";
       errorMsg = null;
       noNativeMatchReason = void 0;
       const videoId = getCanonicalVideoId();
+      const ytVideoId = getYouTubeVideoIdFromPage();
       currentCanonicalVideoId = videoId;
       const rawTitle = manualTitle || extractPageVideoTitle();
       const descriptionText = manualTitle ? "" : extractPageDescriptionText();
@@ -27374,7 +27596,8 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
           duration: videoDuration,
           query: parsedTitle.query,
           rawTitle,
-          descriptionText
+          descriptionText,
+          videoId: ytVideoId || void 0
         });
         if (mySeq !== pipelineSeq) return;
         if (Array.isArray(lrcRes?.trace)) {
@@ -27384,10 +27607,19 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         }
         candidates = Array.isArray(lrcRes?.candidates) ? lrcRes.candidates : [];
         if (!lrcRes?.ok || !lrcRes.match?.syncedLyrics && !lrcRes.match?.plainLyrics) {
+          if (ytVideoId && lrcRes?.recommendAiVideo) {
+            await runYouTubeAiTranscriptionInContent(
+              ytVideoId,
+              videoId,
+              mySeq,
+              lrcRes?.customArrangementReason || lrcRes?.noNativeSyncedReason
+            );
+            return;
+          }
           isLoading = false;
           loadingLabel = "";
           activeTrack = null;
-          noNativeMatchReason = lrcRes?.noNativeSyncedReason || "No native-language synced LRC found across LRCLIB / Kugou / NetEase. Start Live Audio Listening or search manually.";
+          noNativeMatchReason = lrcRes?.noNativeSyncedReason || "No native-language synced LRC found across LRCLIB / Kugou / NetEase. Click AI Transcribe Video or Start Live Listening.";
           pushDebugLog("lrc", "warn", noNativeMatchReason);
           renderOverlay();
           return;
@@ -27610,6 +27842,18 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
               pushDebugLog("audio", "error", errorMsg);
               renderOverlay();
             });
+          },
+          onTranscribeYouTubeVideo: () => {
+            const ytId = getYouTubeVideoIdFromPage();
+            if (!ytId) {
+              errorMsg = "AI Video Transcription is available on YouTube watch pages.";
+              renderOverlay();
+              return;
+            }
+            const mySeq = ++pipelineSeq;
+            const canonicalId = getCanonicalVideoId();
+            currentCanonicalVideoId = canonicalId;
+            void runYouTubeAiTranscriptionInContent(ytId, canonicalId, mySeq);
           },
           onClose: () => {
             overlayVisible = false;

@@ -1,4 +1,4 @@
-import { i as searchLrclibManualInExtension, n as fetchLrclibInExtension, r as lookupWordBreakdownInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-BaDbsxne.js";
+import { i as searchLrclibManualInExtension, n as fetchLrclibInExtension, o as transcribeYouTubeVideoInExtension, r as lookupWordBreakdownInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-CH8FAYZM.js";
 import { t as getExtensionApiKey } from "./chunks/storage-CVG8rH70.js";
 // extension/background.ts
 var OFFSCREEN_DOCUMENT_PATH = "offscreen.html";
@@ -112,7 +112,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 						query: message.query,
 						rawTitle: message.rawTitle,
 						descriptionText: message.descriptionText,
+						videoId: message.videoId,
 						apiKey: apiKey || void 0
+					})
+				};
+			}
+			case "LYRICLENS_TRANSCRIBE_YOUTUBE": {
+				const apiKey = await getExtensionApiKey();
+				if (!apiKey) throw new Error("Add your Gemini API key in the LyricLens extension popup.");
+				return {
+					ok: true,
+					data: await transcribeYouTubeVideoInExtension({
+						apiKey,
+						videoId: String(message.videoId || ""),
+						targetLanguage: String(message.targetLanguage || "English"),
+						trackTitle: message.trackTitle ? String(message.trackTitle) : void 0
 					})
 				};
 			}

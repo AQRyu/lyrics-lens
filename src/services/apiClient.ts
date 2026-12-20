@@ -3,6 +3,7 @@ import type {
   LrcLine,
   LrclibTrack,
   SingleLineAnnotationResponse,
+  YouTubeTranscriptionResponse,
 } from '../shared/types.ts';
 
 export interface YouTubeOembedMeta {
@@ -35,6 +36,8 @@ export async function lookupLrclibTrack(params: {
   candidates: LrclibTrack[];
   resolvedMeta?: { originalTitle: string; originalArtist: string; matchedQuery: string } | null;
   noNativeSyncedReason?: string;
+  recommendAiVideo?: boolean;
+  customArrangementReason?: string;
   trace?: string[];
 }> {
   const qs = new URLSearchParams();
@@ -239,4 +242,75 @@ export async function transcribeLiveAudioChunk(params: {
     throw new Error(data.error || `Live audio transcription failed (${res.status})`);
   }
   return data;
+}
+
+export async function transcribeYouTubeVideoStream(params: {
+  videoId: string;
+  targetLanguage: string;
+  trackTitle?: string;
+  model?: string;
+  signal?: AbortSignal;
+  onProgress?: (info: { stage: string; model?: string; elapsedSec?: number }) => void;
+}): Promise<YouTubeTranscriptionResponse> {
+  const { signal, onProgress, ...body } = params;
+  const res = await fetch('/api/youtube/transcribe-stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error(`YouTube video transcription failed (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult: YouTubeTranscriptionResponse | null = null;
+  let streamError: string | null = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const blocks = buffer.split('\n\n');
+    buffer = blocks.pop() ?? '';
+
+    for (const block of blocks) {
+      const trimmed = block.trim();
+      if (!trimmed || trimmed.startsWith(':')) continue;
+
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of trimmed.split('\n')) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+
+      const rawData = dataLines.join('\n');
+      if (!rawData) continue;
+      const parsed = JSON.parse(rawData);
+
+      if (eventName === 'progress') {
+        onProgress?.(parsed);
+      } else if (eventName === 'complete') {
+        finalResult = parsed as YouTubeTranscriptionResponse;
+      } else if (eventName === 'error') {
+        streamError = parsed.error || 'Gemini YouTube transcription failed.';
+      }
+    }
+  }
+
+  if (streamError) {
+    throw new Error(streamError);
+  }
+  if (!finalResult) {
+    throw new Error('YouTube transcription stream ended before receiving results.');
+  }
+  return finalResult;
 }

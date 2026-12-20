@@ -50,6 +50,7 @@ export interface OverlayCallbacks {
   onLookupWord?: (params: { word: string; line: string }) => Promise<WordBreakdown>;
   onClearDebugLogs?: () => void;
   onStartLiveMode?: () => void;
+  onTranscribeYouTubeVideo?: () => void;
   onCopySuccess?: (message: string) => void;
   onClose?: () => void;
 }
@@ -1823,11 +1824,45 @@ export class ShadowLyricsOverlay {
     if (!this.matchDrawerOpen) return;
     const list = this.manualCandidates ?? this.state.candidates ?? [];
     const currentId = this.state.track?.lrclibId;
-    const sig = `${this.isSearchingManual}:${currentId ?? ''}:${list.map((c) => c.id).join(',')}`;
+    const hasAiVideo = Boolean(this.callbacks.onTranscribeYouTubeVideo);
+    const sig = `${this.isSearchingManual}:${currentId ?? ''}:${hasAiVideo}:${this.state.track?.provider ?? ''}:${list.map((c) => c.id).join(',')}`;
     if (sig === this.lastDrawerSignature) return;
     this.lastDrawerSignature = sig;
 
     this.drawerListEl.textContent = '';
+
+    if (hasAiVideo) {
+      const aiRow = document.createElement('button');
+      aiRow.type = 'button';
+      aiRow.className = 'll-match-item';
+      if (this.state.track?.provider === 'youtube-ai') {
+        aiRow.dataset.current = 'true';
+      }
+
+      const top = document.createElement('div');
+      top.className = 'll-match-top';
+
+      const title = document.createElement('span');
+      title.className = 'll-match-title';
+      title.style.color = '#FBBF24';
+      title.textContent = 'AI Transcribe Full YouTube Video';
+
+      const meta = document.createElement('span');
+      meta.className = 'll-match-meta ll-match-meta-synced';
+      meta.textContent = 'Gemini Multimodal · Synced';
+
+      top.append(title, meta);
+      const preview = document.createElement('div');
+      preview.className = 'll-match-preview';
+      preview.textContent =
+        'Best for covers, mashups, remixes, bilingual tracks, or songs missing from LRCLIB / Kugou / NetEase.';
+      aiRow.append(top, preview);
+      aiRow.addEventListener('click', () => {
+        this.toggleMatchDrawer(false);
+        this.callbacks.onTranscribeYouTubeVideo?.();
+      });
+      this.drawerListEl.appendChild(aiRow);
+    }
 
     if (this.isSearchingManual) {
       const msg = document.createElement('div');
@@ -2074,15 +2109,21 @@ export class ShadowLyricsOverlay {
               ? 'Connecting Audio'
               : 'Live Mode'
       );
+    } else if (track?.isInstrumental) {
+      metaParts.push('Instrumental');
+      if (track.provider === 'youtube-ai') metaParts.push('AI Video');
+      if (nextState.isSavedFromCache) metaParts.push('Saved');
     } else if (track?.detectedLanguage) {
       metaParts.push(track.detectedLanguage);
       if (track.provider && track.provider !== 'custom') {
         metaParts.push(
-          track.provider === 'kugou'
-            ? 'Kugou'
-            : track.provider === 'netease'
-              ? 'NetEase'
-              : 'LRCLIB'
+          track.provider === 'youtube-ai'
+            ? 'AI Video'
+            : track.provider === 'kugou'
+              ? 'Kugou'
+              : track.provider === 'netease'
+                ? 'NetEase'
+                : 'LRCLIB'
         );
       }
       if (nextState.isSavedFromCache) metaParts.push('Saved');
@@ -2092,7 +2133,11 @@ export class ShadowLyricsOverlay {
     // Header button visibility
     const showMatchTools =
       mode === 'lrc' &&
-      Boolean(this.callbacks.onSelectCandidate || this.callbacks.onManualSearchLrclib);
+      Boolean(
+        this.callbacks.onSelectCandidate ||
+          this.callbacks.onManualSearchLrclib ||
+          this.callbacks.onTranscribeYouTubeVideo
+      );
     this.matchesBtn.classList.toggle('ll-hidden', !showMatchTools || isSubtitleBar);
     const candCount = (this.manualCandidates ?? candidates ?? []).length;
     this.matchesBtn.textContent = candCount > 0 ? `Matches (${candCount})` : 'Matches';
@@ -2176,9 +2221,64 @@ export class ShadowLyricsOverlay {
       return;
     }
 
+    if (track?.isInstrumental && lines.length === 0 && !error) {
+      const instSig = `instrumental:${track.videoId}:${Boolean(this.callbacks.onTranscribeYouTubeVideo)}`;
+      if (this.lastLinesSignature === instSig) return;
+      this.lastLinesSignature = instSig;
+      this.bodyEl.textContent = '';
+
+      const box = document.createElement('div');
+      box.className = 'll-empty';
+
+      const heading = document.createElement('div');
+      heading.style.color = '#F8FAFC';
+      heading.style.fontWeight = '600';
+      heading.style.marginBottom = '4px';
+      heading.textContent = 'Instrumental track · No vocals detected';
+      box.appendChild(heading);
+
+      const sub = document.createElement('div');
+      sub.style.fontSize = '12px';
+      sub.style.color = '#94A0B8';
+      sub.textContent =
+        'No sung lyrics were heard in this video. This result is cached so replays stay quiet.';
+      box.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'll-empty-actions';
+
+      if (this.callbacks.onTranscribeYouTubeVideo) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'll-btn-secondary';
+        retryBtn.textContent = 'Retry AI Transcribe';
+        retryBtn.addEventListener('click', () => {
+          this.callbacks.onTranscribeYouTubeVideo?.();
+        });
+        actions.appendChild(retryBtn);
+      }
+
+      if (this.callbacks.onManualSearchLrclib || this.callbacks.onSelectCandidate) {
+        const searchBtn = document.createElement('button');
+        searchBtn.type = 'button';
+        searchBtn.className = 'll-btn-secondary';
+        searchBtn.textContent = 'Search Manually';
+        searchBtn.addEventListener('click', () => {
+          this.toggleMatchDrawer(true);
+        });
+        actions.appendChild(searchBtn);
+      }
+
+      if (actions.childElementCount > 0) {
+        box.appendChild(actions);
+      }
+      this.bodyEl.appendChild(box);
+      return;
+    }
+
     if ((error || nextState.noNativeMatchReason) && lines.length === 0) {
       const reasonText = nextState.noNativeMatchReason || error || '';
-      const errSig = `error:${reasonText}:${Boolean(this.callbacks.onStartLiveMode)}:${candCount}`;
+      const errSig = `error:${reasonText}:${Boolean(this.callbacks.onTranscribeYouTubeVideo)}:${Boolean(this.callbacks.onStartLiveMode)}:${candCount}`;
       if (this.lastLinesSignature === errSig) return;
       this.lastLinesSignature = errSig;
       this.bodyEl.textContent = '';
@@ -2192,10 +2292,23 @@ export class ShadowLyricsOverlay {
       const actions = document.createElement('div');
       actions.className = 'll-empty-actions';
 
+      if (this.callbacks.onTranscribeYouTubeVideo) {
+        const aiBtn = document.createElement('button');
+        aiBtn.type = 'button';
+        aiBtn.className = 'll-btn-primary';
+        aiBtn.textContent = 'AI Transcribe Video';
+        aiBtn.addEventListener('click', () => {
+          this.callbacks.onTranscribeYouTubeVideo?.();
+        });
+        actions.appendChild(aiBtn);
+      }
+
       if (this.callbacks.onStartLiveMode) {
         const liveBtn = document.createElement('button');
         liveBtn.type = 'button';
-        liveBtn.className = 'll-btn-primary';
+        liveBtn.className = this.callbacks.onTranscribeYouTubeVideo
+          ? 'll-btn-secondary'
+          : 'll-btn-primary';
         liveBtn.textContent = 'Start Live Listening';
         liveBtn.addEventListener('click', () => {
           this.callbacks.onStartLiveMode?.();
@@ -2223,7 +2336,7 @@ export class ShadowLyricsOverlay {
     }
 
     if (lines.length === 0 && !interimText) {
-      const emptySig = `empty:${nextState.emptyPrompt ?? ''}:${nextState.emptyActionLabel ?? ''}`;
+      const emptySig = `empty:${nextState.emptyPrompt ?? ''}:${nextState.emptyActionLabel ?? ''}:${Boolean(this.callbacks.onTranscribeYouTubeVideo)}`;
       if (this.lastLinesSignature === emptySig) return;
       this.lastLinesSignature = emptySig;
       this.bodyEl.textContent = '';
@@ -2249,6 +2362,17 @@ export class ShadowLyricsOverlay {
           this.callbacks.onLoadCurrentSong?.();
         });
         actions.appendChild(btn);
+      }
+
+      if (mode === 'lrc' && this.callbacks.onTranscribeYouTubeVideo) {
+        const aiBtn = document.createElement('button');
+        aiBtn.type = 'button';
+        aiBtn.className = nextState.emptyActionLabel ? 'll-btn-secondary' : 'll-btn-primary';
+        aiBtn.textContent = 'AI Transcribe Video';
+        aiBtn.addEventListener('click', () => {
+          this.callbacks.onTranscribeYouTubeVideo?.();
+        });
+        actions.appendChild(aiBtn);
       }
 
       if (mode === 'lrc' && this.callbacks.onManualSearchLrclib) {
@@ -2323,7 +2447,9 @@ export class ShadowLyricsOverlay {
     if (!line) {
       const idle = document.createElement('div');
       idle.className = 'll-translation';
-      idle.textContent = 'Ready for lyrics';
+      idle.textContent = this.state.track?.isInstrumental
+        ? 'Instrumental track · No vocals'
+        : 'Ready for lyrics';
       this.collapsedEl.appendChild(idle);
       return;
     }

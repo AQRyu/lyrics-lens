@@ -1,19 +1,4 @@
-import { a as transcribeLiveAudioChunkInExtension } from "./chunks/geminiExtensionClient-BaDbsxne.js";
-// src/shared/lrcParser.ts
-/**
-* Formats milliseconds into tabular MM:SS.cc display format.
-*/
-function formatTimestamp(ms, includeCentiseconds = false) {
-	const safeMs = Math.max(0, Math.round(ms));
-	const totalSeconds = Math.floor(safeMs / 1e3);
-	const minutes = Math.floor(totalSeconds / 60);
-	const seconds = totalSeconds % 60;
-	const centiseconds = Math.floor(safeMs % 1e3 / 10);
-	const mm = String(minutes).padStart(2, "0");
-	const ss = String(seconds).padStart(2, "0");
-	if (!includeCentiseconds) return `${mm}:${ss}`;
-	return `${mm}:${ss}.${String(centiseconds).padStart(2, "0")}`;
-}
+import { a as transcribeLiveAudioChunkInExtension, s as formatTimestamp } from "./chunks/geminiExtensionClient-CH8FAYZM.js";
 // src/shared/liveAudioWindow.ts
 /**
 * Connects a Web Audio source node into a vocal-presence bandpass chain before feeding
