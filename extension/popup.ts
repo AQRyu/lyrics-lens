@@ -10,6 +10,7 @@ const apiKeyInput = document.getElementById('apiKeyInput') as HTMLInputElement;
 const saveKeyBtn = document.getElementById('saveKeyBtn') as HTMLButtonElement;
 const targetLangSelect = document.getElementById('targetLangSelect') as HTMLSelectElement;
 const autoFetchToggle = document.getElementById('autoFetchToggle') as HTMLInputElement;
+const karaokeModeToggle = document.getElementById('karaokeModeToggle') as HTMLInputElement;
 const songQueryInput = document.getElementById('songQueryInput') as HTMLInputElement;
 const fetchLrcBtn = document.getElementById('fetchLrcBtn') as HTMLButtonElement;
 const startLiveBtn = document.getElementById('startLiveBtn') as HTMLButtonElement;
@@ -40,6 +41,7 @@ async function initPopup(): Promise<void> {
   }
   targetLangSelect.value = prefs.targetLanguage;
   autoFetchToggle.checked = Boolean(prefs.autoFetchNewSongs);
+  karaokeModeToggle.checked = (prefs.pronunciationStyle ?? 'standard') === 'karaoke';
 }
 
 saveKeyBtn.addEventListener('click', async () => {
@@ -63,6 +65,17 @@ autoFetchToggle.addEventListener('change', async () => {
     autoFetchToggle.checked
       ? 'Auto-fetch enabled for new playlist songs.'
       : 'Saved songs reload automatically; new songs wait for click.',
+    'ok',
+  );
+});
+
+karaokeModeToggle.addEventListener('change', async () => {
+  const nextStyle = karaokeModeToggle.checked ? 'karaoke' : 'standard';
+  await saveExtensionOverlayPrefs({ pronunciationStyle: nextStyle });
+  setStatus(
+    karaokeModeToggle.checked
+      ? 'Karaoke sing-along pronunciation enabled.'
+      : 'Standard romanization style restored.',
     'ok',
   );
 });

@@ -1093,6 +1093,7 @@ export class ShadowLyricsOverlay {
   private origBtn: HTMLButtonElement;
   private pronBtn: HTMLButtonElement;
   private transBtn: HTMLButtonElement;
+  private karaokeBtn: HTMLButtonElement;
   private langSelect: HTMLSelectElement;
   private offsetGroupEl: HTMLDivElement;
   private offsetValBtn: HTMLButtonElement;
@@ -1201,7 +1202,7 @@ export class ShadowLyricsOverlay {
     this.displayBtn.className = 'll-icon-btn';
     this.displayBtn.type = 'button';
     this.displayBtn.textContent = 'Aa';
-    this.displayBtn.title = 'Adjust font size & glass opacity';
+    this.displayBtn.title = 'Display settings: font size, opacity & Karaoke style';
     this.displayBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this.displayPanelOpen = !this.displayPanelOpen;
@@ -1337,7 +1338,19 @@ export class ShadowLyricsOverlay {
     this.transBtn = this.makeToggleBtn('Translation', () => {
       this.callbacks.onUpdatePrefs({ showTranslation: !this.state.prefs.showTranslation });
     });
-    toggleGroup.append(this.origBtn, this.pronBtn, this.transBtn);
+    this.karaokeBtn = this.makeToggleBtn('Karaoke', () => {
+      const nextIsKaraoke = (this.state.prefs.pronunciationStyle ?? 'standard') !== 'karaoke';
+      this.callbacks.onUpdatePrefs({
+        pronunciationStyle: nextIsKaraoke ? 'karaoke' : 'standard',
+        ...(nextIsKaraoke && !this.state.prefs.showPronunciation ? { showPronunciation: true } : {}),
+      });
+      this.showSyncFeedback(
+        nextIsKaraoke ? 'Karaoke sing-along mode on' : 'Standard romanization mode'
+      );
+    });
+    this.karaokeBtn.title =
+      'Toggle Karaoke Sing-Along mode: syllable-paced Latin pronunciation with live line sweep';
+    toggleGroup.append(this.origBtn, this.pronBtn, this.transBtn, this.karaokeBtn);
 
     const rightControls = document.createElement('div');
     rightControls.className = 'll-right-controls';
@@ -2210,6 +2223,7 @@ export class ShadowLyricsOverlay {
     this.containerEl.classList.toggle('ll-karaoke-mode', isKaraoke);
     this.styleStandardBtn.dataset.active = String(!isKaraoke);
     this.styleKaraokeBtn.dataset.active = String(isKaraoke);
+    this.karaokeBtn.dataset.active = String(isKaraoke);
 
     // Position via compositor-only translate3d (in Card mode)
     if (!this.isDragging && !isSubtitleBar) {

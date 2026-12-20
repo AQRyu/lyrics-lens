@@ -1315,5 +1315,19 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     }
   });
 
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local' || !changes.lyriclens_overlay_prefs?.newValue) return;
+    const updated = changes.lyriclens_overlay_prefs.newValue as Partial<OverlayPreferences>;
+    prefs = {
+      ...prefs,
+      pronunciationStyle: updated.pronunciationStyle ?? prefs.pronunciationStyle,
+      autoFetchNewSongs: updated.autoFetchNewSongs ?? prefs.autoFetchNewSongs,
+      fontScale: updated.fontScale ?? prefs.fontScale,
+      opacity: updated.opacity ?? prefs.opacity,
+      viewMode: updated.viewMode ?? prefs.viewMode,
+    };
+    renderOverlay();
+  });
+
   void mountOverlay();
 }
