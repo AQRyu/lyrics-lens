@@ -1,4 +1,24 @@
 export type PipelineMode = 'lrc' | 'live';
+export type LyricsProvider = 'lrclib' | 'kugou' | 'netease' | 'custom';
+export type OverlayViewMode = 'card' | 'subtitle';
+
+export interface LiveDebugLogEntry {
+  id: string;
+  ts: number;
+  level: 'info' | 'success' | 'warn' | 'error';
+  stage: 'audio' | 'gemini' | 'lrc' | 'sync';
+  message: string;
+  detail?: string;
+}
+
+export interface WordBreakdown {
+  word: string;
+  reading: string;
+  partOfSpeech: string;
+  literalMeaning: string;
+  contextualMeaning: string;
+  grammarNote?: string;
+}
 
 export interface LrcLine {
   startTimeMs: number;
@@ -40,6 +60,7 @@ export interface AnnotatedTrack {
   title: string;
   artist: string;
   source: PipelineMode;
+  provider?: LyricsProvider;
   detectedLanguage: string;
   pronunciationSystem: string;
   targetLanguage: string;
@@ -61,6 +82,7 @@ export interface LrclibTrack {
   instrumental?: boolean;
   plainLyrics?: string | null;
   syncedLyrics?: string | null;
+  provider?: LyricsProvider;
   /** Client/server computed ranking metadata for Match Switcher UI */
   isSynced?: boolean;
   hasNativeScript?: boolean;
@@ -76,6 +98,10 @@ export interface OverlayPreferences {
   targetLanguage: string;
   modelPreference?: string;
   autoFetchNewSongs?: boolean;
+  viewMode?: OverlayViewMode;
+  fontScale?: number;
+  opacity?: number;
+  showLogs?: boolean;
   offsetMs: number;
   collapsed: boolean;
   position: {
@@ -134,6 +160,10 @@ export const DEFAULT_OVERLAY_PREFS: OverlayPreferences = {
   targetLanguage: 'English',
   modelPreference: 'auto',
   autoFetchNewSongs: false,
+  viewMode: 'card',
+  fontScale: 1,
+  opacity: 0.92,
+  showLogs: false,
   offsetMs: 0,
   collapsed: false,
   position: { x: 24, y: 24 },
@@ -142,7 +172,14 @@ export const DEFAULT_OVERLAY_PREFS: OverlayPreferences = {
 /** Message contract between Chrome MV3 popup, background, offscreen, and content script */
 export type ExtensionMessage =
   | { type: 'LYRICLENS_GET_STATE'; tabId?: number }
-  | { type: 'LYRICLENS_START_LIVE'; tabId?: number; targetLanguage: string }
+  | { type: 'LYRICLENS_GET_PLAYBACK_INFO' }
+  | {
+      type: 'LYRICLENS_START_LIVE';
+      tabId?: number;
+      targetLanguage: string;
+      videoTimeMs?: number;
+      trackTitle?: string;
+    }
   | { type: 'LYRICLENS_STOP_LIVE'; tabId?: number }
   | {
       type: 'LYRICLENS_OFFSCREEN_START';
@@ -150,11 +187,34 @@ export type ExtensionMessage =
       apiKey: string;
       targetLanguage: string;
       tabId: number;
+      videoTimeMs?: number;
+      trackTitle?: string;
     }
   | { type: 'LYRICLENS_OFFSCREEN_STOP' }
+  | {
+      type: 'LYRICLENS_LIVE_CLOCK';
+      videoTimeMs: number;
+      paused: boolean;
+      trackTitle?: string;
+      targetLanguage?: string;
+    }
+  | {
+      type: 'LYRICLENS_OFFSCREEN_CLOCK';
+      videoTimeMs: number;
+      paused: boolean;
+      trackTitle?: string;
+      targetLanguage?: string;
+    }
   | { type: 'LYRICLENS_LIVE_STATUS'; status: LiveSessionStatus; error?: string; tabId?: number }
   | { type: 'LYRICLENS_LIVE_INTERIM'; text: string; tabId?: number }
-  | { type: 'LYRICLENS_LIVE_FINAL'; line: AnnotatedLine; detectedLanguage?: string; pronunciationSystem?: string; tabId?: number }
+  | {
+      type: 'LYRICLENS_LIVE_FINAL';
+      line: AnnotatedLine;
+      detectedLanguage?: string;
+      pronunciationSystem?: string;
+      tabId?: number;
+    }
+  | { type: 'LYRICLENS_DEBUG_LOG'; entry: LiveDebugLogEntry; tabId?: number }
   | { type: 'LYRICLENS_TRIGGER_LRC_SEARCH'; title: string; artist?: string; targetLanguage: string }
   | { type: 'LYRICLENS_UPDATE_PREFS'; prefs: Partial<OverlayPreferences> }
   | { type: 'LYRICLENS_TOGGLE_OVERLAY'; visible?: boolean };

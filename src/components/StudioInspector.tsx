@@ -1,18 +1,23 @@
 import { useRef, useState } from 'react';
 import {
   AudioLines,
+  Copy,
   FileAudio,
   Loader2,
   Mic,
+  MonitorSpeaker,
   Radio,
   RefreshCw,
   Search,
   Square,
+  Terminal,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import {
   TARGET_LANGUAGES,
   type AnnotatedTrack,
+  type LiveDebugLogEntry,
   type LiveSessionState,
   type LrclibTrack,
   type PipelineMode,
@@ -51,6 +56,10 @@ interface StudioInspectorProps {
   onUploadLocalMedia: (file: File) => void;
   onStartLive: () => void;
   onStopLive: () => void;
+  debugLogs?: LiveDebugLogEntry[];
+  showLogs?: boolean;
+  onToggleLogs?: () => void;
+  onClearDebugLogs?: () => void;
 }
 
 export function StudioInspector({
@@ -83,10 +92,15 @@ export function StudioInspector({
   onUploadLocalMedia,
   onStartLive,
   onStopLive,
+  debugLogs = [],
+  showLogs = false,
+  onToggleLogs,
+  onClearDebugLogs,
 }: StudioInspectorProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [showCustomLrc, setShowCustomLrc] = useState(false);
   const [customLrcDraft, setCustomLrcDraft] = useState('');
+  const [copiedLogs, setCopiedLogs] = useState(false);
 
   const parsedPreview = cleanVideoTitle(
     artistInput ? `${artistInput} - ${titleInput}` : titleInput
@@ -242,7 +256,7 @@ export function StudioInspector({
               <label htmlFor="ll-title-input" className="text-xs font-medium text-slate-300">
                 Video Title or Song Query
               </label>
-              <span className="text-[11px] text-slate-500">lrclib.net</span>
+              <span className="text-[11px] text-slate-500">LRCLIB · Kugou · NetEase</span>
             </div>
 
             <input
@@ -283,37 +297,47 @@ export function StudioInspector({
             )}
           </form>
 
-          {/* LRCLIB Search Results */}
+          {/* Multi-Provider LRC Search Results */}
           {lrcResults.length > 0 && (
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-slate-400">
-                LRCLIB Matches ({lrcResults.length})
+                Lyrics Matches ({lrcResults.length})
               </span>
               <div className="flex max-h-44 flex-col divide-y divide-white/[0.06] overflow-y-auto rounded-lg border border-white/[0.08] bg-[#0B0D11]">
-                {lrcResults.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    disabled={isAnnotating || (!item.syncedLyrics && !item.plainLyrics)}
-                    onClick={() => onSelectLrclibTrack(item)}
-                    className="flex items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors hover:bg-white/[0.05] disabled:opacity-45"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-medium text-slate-100">
-                        {item.trackName}
-                      </p>
-                      <p className="truncate text-[11px] text-slate-400">
-                        {item.artistName}
-                        {item.syncedLyrics ? ' · Synced LRC' : ' · Plain only'}
-                      </p>
-                    </div>
-                    {item.duration ? (
-                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400">
-                        {formatTimestamp(item.duration * 1000)}
-                      </span>
-                    ) : null}
-                  </button>
-                ))}
+                {lrcResults.map((item) => {
+                  const providerLabel =
+                    item.provider === 'kugou'
+                      ? 'Kugou'
+                      : item.provider === 'netease'
+                        ? 'NetEase'
+                        : 'LRCLIB';
+                  return (
+                    <button
+                      key={`${item.provider || 'lrclib'}-${item.id}`}
+                      type="button"
+                      disabled={isAnnotating || (!item.syncedLyrics && !item.plainLyrics)}
+                      onClick={() => onSelectLrclibTrack(item)}
+                      className="flex items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors hover:bg-white/[0.05] disabled:opacity-45"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-medium text-slate-100">
+                          {item.trackName}
+                        </p>
+                        <p className="truncate text-[11px] text-slate-400">
+                          {item.artistName}
+                          {' · '}
+                          {providerLabel}
+                          {item.syncedLyrics ? ' · Synced LRC' : ' · Plain only'}
+                        </p>
+                      </div>
+                      {item.duration ? (
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400">
+                          {formatTimestamp(item.duration * 1000)}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -358,9 +382,15 @@ export function StudioInspector({
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">Storage</div>
+                  <div className="text-[11px] text-slate-500">Storage & Source</div>
                   <div className="mt-0.5 text-slate-200">
-                    {wasFromCache ? 'Loaded from local cache' : 'Fresh batch · Cached'}
+                    {activeTrack.provider === 'kugou'
+                      ? 'Kugou'
+                      : activeTrack.provider === 'netease'
+                        ? 'NetEase'
+                        : 'LRCLIB'}
+                    {' · '}
+                    {wasFromCache ? 'Cached' : 'Fresh'}
                   </div>
                 </div>
                 {activeTrack.usedModel && (
@@ -417,38 +447,53 @@ export function StudioInspector({
         <div className="flex flex-1 flex-col gap-4 p-4">
           <div className="flex flex-col gap-2">
             <span className="text-xs font-medium text-slate-300">Audio Capture Source</span>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 disabled={isLiveActive}
-                onClick={() => onLiveSourceChange('microphone')}
-                className={`flex h-10 items-center justify-center gap-2 rounded-lg border text-xs font-medium transition-colors disabled:opacity-50 ${
-                  liveSource === 'microphone'
+                onClick={() => onLiveSourceChange('tab-audio')}
+                className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap ${
+                  liveSource === 'tab-audio'
                     ? 'border-amber-500/60 bg-amber-500/10 text-amber-300'
                     : 'border-white/10 bg-[#0B0D11] text-slate-300 hover:border-white/20'
                 }`}
               >
-                <Mic className="h-3.5 w-3.5" />
-                Live Microphone
+                <MonitorSpeaker className="h-3.5 w-3.5 shrink-0" />
+                Tab Audio
               </button>
               <button
                 type="button"
                 disabled={isLiveActive}
                 onClick={() => onLiveSourceChange('media-element')}
-                className={`flex h-10 items-center justify-center gap-2 rounded-lg border text-xs font-medium transition-colors disabled:opacity-50 ${
+                className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap ${
                   liveSource === 'media-element'
                     ? 'border-amber-500/60 bg-amber-500/10 text-amber-300'
                     : 'border-white/10 bg-[#0B0D11] text-slate-300 hover:border-white/20'
                 }`}
               >
-                <FileAudio className="h-3.5 w-3.5" />
-                Active Player
+                <FileAudio className="h-3.5 w-3.5 shrink-0" />
+                Local File
+              </button>
+              <button
+                type="button"
+                disabled={isLiveActive}
+                onClick={() => onLiveSourceChange('microphone')}
+                className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap ${
+                  liveSource === 'microphone'
+                    ? 'border-amber-500/60 bg-amber-500/10 text-amber-300'
+                    : 'border-white/10 bg-[#0B0D11] text-slate-300 hover:border-white/20'
+                }`}
+              >
+                <Mic className="h-3.5 w-3.5 shrink-0" />
+                Mic
               </button>
             </div>
             <p className="text-[11.5px] leading-relaxed text-slate-400">
-              {liveSource === 'microphone'
-                ? 'Sing, speak, or play a song near your microphone. Audio streams via AudioWorklet at 16 kHz mono 16-bit PCM.'
-                : 'Captures the active player element while keeping speakers connected. Upload a vocal song to test live transcription.'}
+              {liveSource === 'tab-audio'
+                ? 'Captures clean digital audio directly from YouTube, Spotify, or this browser tab (no microphone noise). Select the tab and check "Share tab audio".'
+                : liveSource === 'media-element'
+                  ? 'Captures an uploaded local audio/video file directly while keeping speakers connected.'
+                  : 'Optional microphone fallback for singing or external speakers near your device.'}
             </p>
           </div>
 
@@ -475,22 +520,22 @@ export function StudioInspector({
             )}
           </button>
 
-          {/* Real Audio Level & Live Session Telemetry */}
+          {/* Real Audio Level & Live Engine Info */}
           <div className="flex flex-col gap-3 rounded-lg border border-white/[0.08] bg-[#0B0D11] p-3.5">
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400">Session State</span>
               <span className="font-medium text-slate-100 capitalize">
                 {liveState.status === 'listening'
-                  ? 'Listening · Auto-detect language'
+                  ? 'Listening · Vocal-EQ 5.5s WAV'
                   : liveState.status === 'reconnecting'
-                    ? `Rolling over session (#${liveState.reconnectCount})`
+                    ? `Retrying (${liveState.reconnectCount})`
                     : liveState.status}
               </span>
             </div>
 
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span>16 kHz PCM Input Level</span>
+                <span>Vocal-EQ Input Level</span>
                 <span className="font-mono tabular-nums">
                   {Math.round(audioLevel * 100)}%
                 </span>
@@ -505,13 +550,13 @@ export function StudioInspector({
 
             <div className="grid grid-cols-2 gap-3 border-t border-white/[0.06] pt-2.5 text-[11.5px]">
               <div>
-                <div className="text-slate-500">Live Model</div>
-                <div className="mt-0.5 font-mono text-slate-200">gemini-3.5-transcribe-live</div>
+                <div className="text-slate-500">Audio Engine</div>
+                <div className="mt-0.5 font-mono text-slate-200">5.5s Vocal-EQ WAV</div>
               </div>
               <div>
-                <div className="text-slate-500">Context Annotator</div>
+                <div className="text-slate-500">Multimodal Model</div>
                 <div className="mt-0.5 font-mono text-slate-200">
-                  {modelPreference === 'auto' ? 'Auto pool (+2 lines)' : `${modelPreference} (+2 lines)`}
+                  {modelPreference === 'auto' ? 'gemini-3.5-flash-lite' : modelPreference}
                 </div>
               </div>
             </div>
@@ -519,8 +564,109 @@ export function StudioInspector({
 
           {liveState.interimText && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.07] p-3">
-              <div className="text-[11px] font-medium text-amber-300">Interim Transcript</div>
-              <p className="mt-1 text-sm text-white">{liveState.interimText}</p>
+              <div className="text-[11px] font-medium text-amber-300">Current Window</div>
+              <p className="mt-1 text-xs text-slate-100">{liveState.interimText}</p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Opt-In Under-the-Hood Live Logs Toggle & Console */}
+      {onToggleLogs && (
+        <div className="border-t border-white/[0.08] p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Terminal className="h-3.5 w-3.5 text-amber-400" />
+              <div>
+                <div className="text-xs font-medium text-slate-200">Under-the-Hood Live Logs</div>
+                <div className="text-[11px] text-slate-400">
+                  Inspect LRC matching, RMS, WAV chunks & Gemini timing
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={showLogs}
+              onClick={onToggleLogs}
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                showLogs ? 'bg-amber-500' : 'bg-white/15'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[#0B0D11] transition-transform ${
+                  showLogs ? 'translate-x-4.5' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          {showLogs && (
+            <div className="mt-3 flex flex-col overflow-hidden rounded-lg border border-white/[0.08] bg-[#07090D]">
+              <div className="flex items-center justify-between border-b border-white/[0.06] px-2.5 py-1.5 text-[11px] text-slate-400">
+                <span className="font-mono tabular-nums">{debugLogs.length} events</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const text = debugLogs
+                        .map((e) => {
+                          const t = new Date(e.ts).toTimeString().slice(0, 8);
+                          return `[${t}] [${e.stage.toUpperCase()}] ${e.message}${e.detail ? ` — ${e.detail}` : ''}`;
+                        })
+                        .join('\n');
+                      void navigator.clipboard?.writeText(text).then(() => {
+                        setCopiedLogs(true);
+                        window.setTimeout(() => setCopiedLogs(false), 1600);
+                      });
+                    }}
+                    disabled={debugLogs.length === 0}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <Copy className="h-3 w-3" />
+                    {copiedLogs ? 'Copied' : 'Copy'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onClearDebugLogs}
+                    disabled={debugLogs.length === 0}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div className="max-h-52 overflow-y-auto p-2 font-mono text-[11px] leading-relaxed">
+                {debugLogs.length === 0 ? (
+                  <p className="py-3 text-center text-slate-500">
+                    Waiting for LRC lookup or Live Audio chunks...
+                  </p>
+                ) : (
+                  debugLogs.map((entry) => {
+                    const timeStr = new Date(entry.ts).toTimeString().slice(0, 8);
+                    const colorClass =
+                      entry.level === 'error'
+                        ? 'text-red-300'
+                        : entry.level === 'warn'
+                          ? 'text-amber-300'
+                          : entry.level === 'success'
+                            ? 'text-emerald-300'
+                            : 'text-slate-300';
+                    return (
+                      <div key={entry.id} className="mb-1 break-words">
+                        <span className="text-slate-500">{timeStr}</span>{' '}
+                        <span className="text-amber-400/90 uppercase">[{entry.stage}]</span>{' '}
+                        <span className={colorClass}>{entry.message}</span>
+                        {entry.detail && (
+                          <div className="pl-4 text-[10.5px] text-slate-500">{entry.detail}</div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
             </div>
           )}
         </div>

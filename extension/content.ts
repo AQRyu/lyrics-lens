@@ -15,10 +15,12 @@ import {
   DEFAULT_OVERLAY_PREFS,
   type AnnotatedLine,
   type AnnotatedTrack,
+  type LiveDebugLogEntry,
   type LiveSessionStatus,
   type LrclibTrack,
   type OverlayPreferences,
   type PipelineMode,
+  type WordBreakdown,
 } from '../src/shared/types.ts';
 import {
   getCachedExtensionTrack,
@@ -56,6 +58,37 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   let activeVideoEl: HTMLVideoElement | null = null;
   let rafId = 0;
   let pipelineSeq = 0;
+  let debugLogs: LiveDebugLogEntry[] = [];
+
+  function pushDebugLog(
+    stage: LiveDebugLogEntry['stage'],
+    level: LiveDebugLogEntry['level'],
+    message: string,
+    detail?: string
+  ): void {
+    debugLogs = [
+      ...debugLogs.slice(-119),
+      {
+        id: `c-log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ts: Date.now(),
+        stage,
+        level,
+        message,
+        detail,
+      },
+    ];
+    renderOverlay();
+  }
+
+  function parseClockTextToMs(raw: string | null | undefined): number | undefined {
+    const cleaned = raw?.trim();
+    if (!cleaned) return undefined;
+    const parts = cleaned.split(':').map((n) => parseInt(n, 10));
+    if (parts.some((n) => !Number.isFinite(n))) return undefined;
+    if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
+    if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+    return undefined;
+  }
 
   function getCanonicalVideoId(): string {
     try {
@@ -64,6 +97,14 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
         const v = url.searchParams.get('v');
         if (v) return `yt:${v}`;
       }
+      if (url.hostname.includes('open.spotify.com')) {
+        const trackTitle = extractPageVideoTitle();
+        return trackTitle ? `sp:${trackTitle.toLowerCase()}` : `sp:${url.pathname}`;
+      }
+      if (url.hostname.includes('soundcloud.com')) {
+        const trackTitle = extractPageVideoTitle();
+        return trackTitle ? `sc:${trackTitle.toLowerCase()}` : `sc:${url.pathname}`;
+      }
       return `url:${url.origin}${url.pathname}`;
     } catch {
       return `url:${window.location.href}`;
@@ -71,6 +112,29 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   }
 
   function extractPageVideoTitle(): string {
+    const host = window.location.hostname;
+    if (host.includes('open.spotify.com')) {
+      const titleEl = document.querySelector<HTMLElement>(
+        '[data-testid="context-item-info-title"] a, [data-testid="nowplaying-track-link"]'
+      );
+      const artistEl = document.querySelector<HTMLElement>(
+        '[data-testid="context-item-info-subtitles"] a, [data-testid="context-item-info-artist"]'
+      );
+      const t = titleEl?.textContent?.trim();
+      const a = artistEl?.textContent?.trim();
+      if (t) return a ? `${t} - ${a}` : t;
+    }
+    if (host.includes('soundcloud.com')) {
+      const titleEl = document.querySelector<HTMLElement>(
+        '.playbackSoundBadge__titleLink, .soundTitle__title span'
+      );
+      const artistEl = document.querySelector<HTMLElement>(
+        '.playbackSoundBadge__lightLink, .soundTitle__username'
+      );
+      const t = titleEl?.getAttribute('title')?.trim() || titleEl?.textContent?.trim();
+      const a = artistEl?.textContent?.trim();
+      if (t) return a ? `${t} - ${a}` : t;
+    }
     const ytHeading = document.querySelector<HTMLElement>(
       'h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string, ytmusic-player-bar .title'
     );
@@ -80,11 +144,6 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     return document.title.replace(/\s*-\s*YouTube$/i, '').trim();
   }
 
-  /**
-   * Reads the visible YouTube video description snippet directly from the page DOM
-   * so native CJK/Kana/Hangul titles (e.g. "我借人间二两墨 - L (桃籽), 周林枫") are extracted
-   * at zero API cost before querying LRCLIB.
-   */
   function extractPageDescriptionText(): string {
     const parts: string[] = [];
     const selectors = [
@@ -120,25 +179,60 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     );
   }
 
+  function getActivePlaybackTimeMs(): number {
+    if (activeVideoEl && Number.isFinite(activeVideoEl.currentTime)) {
+      return Math.round(activeVideoEl.currentTime * 1000);
+    }
+    const host = window.location.hostname;
+    if (host.includes('open.spotify.com')) {
+      const pos = document.querySelector<HTMLElement>('[data-testid="playback-position"]');
+      const parsed = parseClockTextToMs(pos?.textContent);
+      if (typeof parsed === 'number') return parsed;
+    }
+    if (host.includes('soundcloud.com')) {
+      const pos = document.querySelector<HTMLElement>('.playbackTimeline__timePassed span:last-child');
+      const parsed = parseClockTextToMs(pos?.textContent);
+      if (typeof parsed === 'number') return parsed;
+    }
+    return 0;
+  }
+
+  function getActivePlaybackPaused(): boolean {
+    if (activeVideoEl) return activeVideoEl.paused;
+    const host = window.location.hostname;
+    if (host.includes('open.spotify.com')) {
+      const btn = document.querySelector<HTMLButtonElement>('[data-testid="control-button-playpause"]');
+      const label = btn?.getAttribute('aria-label') || '';
+      if (/play/i.test(label) && !/pause/i.test(label)) return true;
+      return false;
+    }
+    return false;
+  }
+
   function getActiveVideoDurationSec(): number | undefined {
     if (activeVideoEl && Number.isFinite(activeVideoEl.duration) && activeVideoEl.duration > 5) {
       return Math.round(activeVideoEl.duration);
     }
-    // Fallback: read YouTube player duration label (e.g. "2:55") if <video> metadata is still hydrating
-    const durLabel = document.querySelector<HTMLElement>('.ytp-time-duration')?.textContent?.trim();
-    if (durLabel) {
-      const nums = durLabel.split(':').map((n) => parseInt(n, 10));
-      if (nums.every((n) => Number.isFinite(n))) {
-        if (nums.length === 2) return nums[0] * 60 + nums[1];
-        if (nums.length === 3) return nums[0] * 3600 + nums[1] * 60 + nums[2];
-      }
+    const host = window.location.hostname;
+    if (host.includes('open.spotify.com')) {
+      const dur = document.querySelector<HTMLElement>('[data-testid="playback-duration"]');
+      const ms = parseClockTextToMs(dur?.textContent);
+      if (ms && ms > 5000) return Math.round(ms / 1000);
     }
+    if (host.includes('soundcloud.com')) {
+      const dur = document.querySelector<HTMLElement>('.playbackTimeline__duration span:last-child');
+      const ms = parseClockTextToMs(dur?.textContent);
+      if (ms && ms > 5000) return Math.round(ms / 1000);
+    }
+    const durLabel = document.querySelector<HTMLElement>('.ytp-time-duration')?.textContent?.trim();
+    const ms = parseClockTextToMs(durLabel);
+    if (ms && ms > 5000) return Math.round(ms / 1000);
     return undefined;
   }
 
   function renderOverlay(): void {
     if (!overlay) return;
-    const currentTimeMs = activeVideoEl ? activeVideoEl.currentTime * 1000 : 0;
+    const currentTimeMs = getActivePlaybackTimeMs();
     const lines = mode === 'live' ? liveLines : (activeTrack?.lines ?? []);
     const pageTitle = extractPageVideoTitle();
 
@@ -164,6 +258,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
         mode === 'lrc' && !activeTrack && !noNativeMatchReason
           ? 'Load & Save Lyrics for This Song'
           : undefined,
+      debugLogs,
       prefs,
     });
   }
@@ -174,13 +269,28 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       if (!activeVideoEl || !document.contains(activeVideoEl)) {
         activeVideoEl = findPrimaryVideoElement();
       }
-      if (overlayVisible && mode === 'lrc' && activeVideoEl) {
+      if (overlayVisible && (mode === 'lrc' || mode === 'live')) {
         renderOverlay();
       }
       rafId = requestAnimationFrame(loop);
     };
     rafId = requestAnimationFrame(loop);
   }
+
+  // Send real player clock heartbeats to offscreen tab-capture engine while Live Mode runs
+  window.setInterval(() => {
+    if (mode === 'live' && (liveStatus === 'listening' || liveStatus === 'connecting')) {
+      chrome.runtime
+        .sendMessage({
+          type: 'LYRICLENS_LIVE_CLOCK',
+          videoTimeMs: getActivePlaybackTimeMs(),
+          paused: getActivePlaybackPaused(),
+          trackTitle: extractPageVideoTitle(),
+          targetLanguage: prefs.targetLanguage,
+        })
+        .catch(() => {});
+    }
+  }, 750);
 
   async function annotateAndApplyLrclibMatch(
     match: LrclibTrack,
@@ -259,6 +369,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       title: match.trackName,
       artist: match.artistName,
       source: 'lrc',
+      provider: match.provider || 'lrclib',
       detectedLanguage: chineseTrack
         ? 'Mandarin Chinese'
         : batchRes.data.detectedLanguage || instantPron.detectedLanguage,
@@ -292,6 +403,12 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     };
 
     await saveCachedExtensionTrack(track);
+    pushDebugLog(
+      'gemini',
+      'success',
+      `Annotated ${track.lines.length} lines into ${prefs.targetLanguage}`,
+      `${track.usedModel || 'gemini'} · ${(track.provider || 'lrclib').toUpperCase()}`
+    );
     activeTrack = track;
     wasFromCache = false;
     isLoading = false;
@@ -353,6 +470,12 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
 
     try {
       const videoDuration = getActiveVideoDurationSec();
+      pushDebugLog(
+        'lrc',
+        'info',
+        `Searching synced lyrics for "${trackName}"`,
+        videoDuration ? `Duration ${videoDuration}s` : undefined
+      );
 
       const lrcRes = await chrome.runtime.sendMessage({
         type: 'LYRICLENS_LOOKUP_LRC',
@@ -366,6 +489,12 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
 
       if (mySeq !== pipelineSeq) return;
 
+      if (Array.isArray(lrcRes?.trace)) {
+        for (const step of lrcRes.trace as string[]) {
+          pushDebugLog('lrc', 'info', step);
+        }
+      }
+
       candidates = Array.isArray(lrcRes?.candidates) ? (lrcRes.candidates as LrclibTrack[]) : [];
 
       if (!lrcRes?.ok || (!lrcRes.match?.syncedLyrics && !lrcRes.match?.plainLyrics)) {
@@ -374,7 +503,8 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
         activeTrack = null;
         noNativeMatchReason =
           (lrcRes?.noNativeSyncedReason as string | undefined) ||
-          'No native-language synced LRC found on LRCLIB for this video. Start Live Audio Listening or search manually.';
+          'No native-language synced LRC found across LRCLIB / Kugou / NetEase. Start Live Audio Listening or search manually.';
+        pushDebugLog('lrc', 'warn', noNativeMatchReason);
         renderOverlay();
         return;
       }
@@ -413,10 +543,13 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     activeVideoEl = findPrimaryVideoElement();
     renderOverlay();
 
-    if (
-      window.location.pathname !== '/watch' &&
-      !window.location.hostname.includes('music.youtube')
-    ) {
+    const host = window.location.hostname;
+    const isSupportedMusicSurface =
+      window.location.pathname === '/watch' ||
+      host.includes('music.youtube') ||
+      host.includes('open.spotify.com') ||
+      host.includes('soundcloud.com');
+    if (!isSupportedMusicSurface) {
       return;
     }
 
@@ -518,20 +651,58 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
           }
           return [];
         },
+        onSaveCustomTimings: (updatedLines) => {
+          if (!activeTrack) return;
+          const updatedTrack: AnnotatedTrack = {
+            ...activeTrack,
+            isTimingEstimated: false,
+            offsetMs: 0,
+            lines: updatedLines,
+            cachedAt: Date.now(),
+          };
+          activeTrack = updatedTrack;
+          prefs = { ...prefs, offsetMs: 0 };
+          void saveExtensionOverlayPrefs({ offsetMs: 0 });
+          void saveCachedExtensionTrack(updatedTrack);
+          pushDebugLog('sync', 'success', `Saved Tap-to-Sync timestamps (${updatedLines.length} lines)`);
+          renderOverlay();
+        },
+        onLookupWord: async ({ word, line }) => {
+          const res = await chrome.runtime.sendMessage({
+            type: 'LYRICLENS_LOOKUP_WORD',
+            word,
+            line,
+            targetLanguage: prefs.targetLanguage,
+            trackTitle: activeTrack?.title || extractPageVideoTitle(),
+          });
+          if (!res?.ok || !res.data) {
+            throw new Error(res?.error || 'Word lookup failed.');
+          }
+          return res.data as WordBreakdown;
+        },
+        onClearDebugLogs: () => {
+          debugLogs = [];
+          renderOverlay();
+        },
         onStartLiveMode: () => {
+          pushDebugLog('audio', 'info', 'Requesting Chrome Tab Audio capture...');
           void chrome.runtime
             .sendMessage({
               type: 'LYRICLENS_START_LIVE',
               targetLanguage: prefs.targetLanguage,
+              videoTimeMs: getActivePlaybackTimeMs(),
+              trackTitle: extractPageVideoTitle(),
             })
             .then((res) => {
               if (!res?.ok && res?.error) {
                 errorMsg = String(res.error);
+                pushDebugLog('audio', 'error', errorMsg);
                 renderOverlay();
               }
             })
             .catch((err) => {
               errorMsg = err instanceof Error ? err.message : 'Unable to start live audio capture.';
+              pushDebugLog('audio', 'error', errorMsg);
               renderOverlay();
             });
         },
@@ -560,6 +731,23 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     switch (message?.type) {
       case 'LYRICLENS_PING':
         sendResponse({ ok: true });
+        return false;
+
+      case 'LYRICLENS_GET_PLAYBACK_INFO':
+        sendResponse({
+          ok: true,
+          videoTimeMs: getActivePlaybackTimeMs(),
+          paused: getActivePlaybackPaused(),
+          trackTitle: extractPageVideoTitle(),
+          durationSec: getActiveVideoDurationSec(),
+        });
+        return false;
+
+      case 'LYRICLENS_DEBUG_LOG':
+        if (message.entry) {
+          debugLogs = [...debugLogs.slice(-119), message.entry as LiveDebugLogEntry];
+          renderOverlay();
+        }
         return false;
 
       case 'LYRICLENS_TOGGLE_OVERLAY':
@@ -608,6 +796,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
           liveLines[idx] = line;
         } else {
           liveLines.push(line);
+          liveLines.sort((a, b) => a.startTimeMs - b.startTimeMs);
         }
         const videoId = getCanonicalVideoId();
         const savedLiveTrack: AnnotatedTrack = {

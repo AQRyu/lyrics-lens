@@ -168,3 +168,96 @@ export const TITLE_RESOLUTION_SYSTEM_INSTRUCTION = [
   'Always put the clean Simplified Chinese / native script title alone as the first searchQueries item so LRCLIB search matches accurately.',
 ].join('\n');
 
+export const WORD_BREAKDOWN_SCHEMA = {
+  type: 'object',
+  properties: {
+    word: { type: 'string', description: 'The exact word or character clicked by the user.' },
+    reading: {
+      type: 'string',
+      description: 'Accurate pronunciation (tone-marked Pinyin for Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean, or phonetic reading).',
+    },
+    partOfSpeech: {
+      type: 'string',
+      description: 'Concise grammatical category written in the user target language (e.g., "Verb", "Noun", "Poetic Idiom").',
+    },
+    literalMeaning: {
+      type: 'string',
+      description: 'Short core dictionary meaning in the target language.',
+    },
+    contextualMeaning: {
+      type: 'string',
+      description: 'What this word means specifically inside the given lyric line, in the target language (1 short sentence).',
+    },
+    grammarNote: {
+      type: 'string',
+      description: 'Optional concise nuance, character breakdown, or poetic imagery note in the target language.',
+    },
+  },
+  required: ['word', 'reading', 'partOfSpeech', 'literalMeaning', 'contextualMeaning'],
+} as const;
+
+export function buildWordBreakdownSystemInstruction(targetLanguage: string): string {
+  return [
+    'You are LyricLens, an expert multilingual song-lyrics dictionary and language tutor.',
+    `Explain the clicked word/phrase concisely in ${targetLanguage}, using the full lyric line for poetic context.`,
+    'For Chinese, always return tone-marked Pinyin in reading (e.g., "rén jiān").',
+    'For Japanese, return Hepburn Romaji + hiragana if helpful. For Korean, return Revised Romanization.',
+    'Keep every field crisp, accurate, and directly useful while listening to a song.',
+  ].join('\n');
+}
+
+export const LIVE_AUDIO_CHUNK_SCHEMA = {
+  type: 'object',
+  properties: {
+    detectedLanguage: {
+      type: 'string',
+      description: 'Detected singing language (e.g., "Mandarin Chinese", "Japanese", "Korean", "English").',
+    },
+    pronunciationSystem: {
+      type: 'string',
+      description: 'Pronunciation notation used (e.g., "Tone-marked Pinyin", "Hepburn Romaji", "Revised Romanization", "Phonetic").',
+    },
+    lines: {
+      type: 'array',
+      description: 'All distinct sung lyric phrases heard in this audio clip, ordered chronologically. Return an empty array ONLY when the clip is purely instrumental or silent.',
+      items: {
+        type: 'object',
+        properties: {
+          offsetSec: {
+            type: 'number',
+            description: 'Approximate start time in seconds from the start of this audio clip (0.0 to clip duration).',
+          },
+          original: {
+            type: 'string',
+            description: 'Exact sung lyrics in their native script (e.g. Simplified Chinese Hanzi, Japanese Kanji/Kana, Korean Hangul). Never write Pinyin/Romaji here.',
+          },
+          pronunciation: {
+            type: 'string',
+            description: 'Accurate pronunciation guide (tone-marked Pinyin for Mandarin Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean).',
+          },
+          translation: {
+            type: 'string',
+            description: 'Complete, natural, poetic translation into the requested target language. NEVER leave empty.',
+          },
+        },
+        required: ['offsetSec', 'original', 'pronunciation', 'translation'],
+      },
+    },
+  },
+  required: ['detectedLanguage', 'pronunciationSystem', 'lines'],
+} as const;
+
+export function buildLiveAudioChunkSystemInstruction(targetLanguage: string): string {
+  return [
+    'You are LyricLens Live, an expert singing-voice lyric transcriber and translator.',
+    'Listen strictly to the SINGING VOCALS physically audible inside the attached short audio clip (including soft vocals, high falsetto, Chinese opera/gufeng vocals, or vocals mixed with instruments).',
+    'Rules:',
+    '1. Transcribe ONLY vocals that are genuinely sung in this audio waveform. NEVER guess, invent, or recall song lyrics from memory.',
+    '2. If the clip is silent, noise-only, or purely instrumental with no human singing voice, you MUST return lines: []. NEVER hallucinate speech or lyrics during silence or instrumental intros/breaks.',
+    '3. Transcribe every distinct sung lyric phrase in its NATIVE SCRIPT (e.g., Simplified Chinese characters for Mandarin songs, Japanese script for J-pop, Hangul for K-pop). Do NOT skip audible sung lines.',
+    '4. If a previous-lines list is provided, use it only for spelling/continuity and do NOT repeat a line that was already completely transcribed in the previous clip.',
+    `5. For EVERY transcribed line, ALWAYS provide BOTH accurate pronunciation (tone-marked Pinyin for Mandarin Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean) AND a complete, natural ${targetLanguage} translation.`,
+    '6. Set offsetSec accurately to where each sung phrase begins within this audio clip (starting from 0.0).',
+  ].join('\n');
+}
+

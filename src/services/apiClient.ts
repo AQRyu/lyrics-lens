@@ -35,6 +35,7 @@ export async function lookupLrclibTrack(params: {
   candidates: LrclibTrack[];
   resolvedMeta?: { originalTitle: string; originalArtist: string; matchedQuery: string } | null;
   noNativeSyncedReason?: string;
+  trace?: string[];
 }> {
   const qs = new URLSearchParams();
   if (params.trackName) qs.set('track_name', params.trackName);
@@ -129,7 +130,7 @@ export async function annotateLyricsBatchStream(params: {
 
     for (const block of blocks) {
       const trimmed = block.trim();
-      if (!trimmed || trimmed.startsWith(':')) continue; // Ignore keepalive comments
+      if (!trimmed || trimmed.startsWith(':')) continue;
 
       let eventName = 'message';
       const dataLines: string[] = [];
@@ -178,6 +179,64 @@ export async function annotateSingleLiveLine(params: {
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || `Line annotation failed (${res.status})`);
+  }
+  return data;
+}
+
+export async function lookupWordBreakdown(params: {
+  word: string;
+  line: string;
+  targetLanguage: string;
+  trackTitle?: string;
+  model?: string;
+}): Promise<{
+  word: string;
+  reading: string;
+  partOfSpeech: string;
+  literalMeaning: string;
+  contextualMeaning: string;
+  grammarNote?: string;
+  usedModel?: string;
+}> {
+  const res = await fetch('/api/lookup/word', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Word lookup failed (${res.status})`);
+  }
+  return data;
+}
+
+export async function transcribeLiveAudioChunk(params: {
+  audioBase64: string;
+  targetLanguage: string;
+  trackTitle?: string;
+  previousLines?: string[];
+  durationSec?: number;
+  model?: string;
+}): Promise<{
+  detectedLanguage: string;
+  pronunciationSystem: string;
+  lines: Array<{
+    offsetSec: number;
+    original: string;
+    pronunciation: string;
+    translation: string;
+  }>;
+  usedModel?: string;
+  latencyMs?: number;
+}> {
+  const res = await fetch('/api/live/transcribe-chunk', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Live audio transcription failed (${res.status})`);
   }
   return data;
 }

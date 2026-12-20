@@ -9,12 +9,16 @@ import {
   ANNOTATION_MODEL,
   ANNOTATION_MODELS,
   BATCH_ANNOTATION_SCHEMA,
+  LIVE_AUDIO_CHUNK_SCHEMA,
   LIVE_TRANSCRIPTION_MODEL,
   SINGLE_LINE_ANNOTATION_SCHEMA,
   TITLE_RESOLUTION_SCHEMA,
   TITLE_RESOLUTION_SYSTEM_INSTRUCTION,
+  WORD_BREAKDOWN_SCHEMA,
   buildBatchSystemInstruction,
+  buildLiveAudioChunkSystemInstruction,
   buildSingleLineSystemInstruction,
+  buildWordBreakdownSystemInstruction,
   getModelChain,
   type AnnotationModelSpec,
 } from './src/shared/geminiSchemas.ts';
@@ -29,6 +33,7 @@ import {
   ensureReliablePronunciation,
   isChineseLyrics,
 } from './src/shared/localPronunciation.ts';
+import { searchSecondarySyncedProviders } from './src/shared/lyricsProviders.ts';
 import type { LrcLine, LrclibTrack } from './src/shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -174,10 +179,11 @@ async function extractNativeQueriesFromYouTube(videoId: string): Promise<{
   queries: string[];
   originalTitle?: string;
   originalArtist?: string;
+  nativePairs: Array<[string, string]>;
   descriptionText?: string;
   durationSec?: number;
 }> {
-  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return { queries: [] };
+  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return { queries: [], nativePairs: [] };
   try {
     const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
       headers: {
@@ -186,7 +192,7 @@ async function extractNativeQueriesFromYouTube(videoId: string): Promise<{
       },
       signal: AbortSignal.timeout(4500),
     });
-    if (!res.ok) return { queries: [] };
+    if (!res.ok) return { queries: [], nativePairs: [] };
     const html = await res.text();
 
     let durationSec: number | undefined;
@@ -197,7 +203,7 @@ async function extractNativeQueriesFromYouTube(videoId: string): Promise<{
     }
 
     const descMatch = html.match(/"attributedDescription":\{"content":"((?:[^"\\]|\\.)*)"/);
-    if (!descMatch) return { queries: [], durationSec };
+    if (!descMatch) return { queries: [], nativePairs: [], durationSec };
     const fullDesc = JSON.parse(`"${descMatch[1]}"`) as string;
     const extracted = extractNativeQueriesFromText(fullDesc);
 
@@ -207,7 +213,7 @@ async function extractNativeQueriesFromYouTube(videoId: string): Promise<{
       durationSec,
     };
   } catch {
-    return { queries: [] };
+    return { queries: [], nativePairs: [] };
   }
 }
 
@@ -336,6 +342,10 @@ async function startServer() {
     try {
       const allCandidates: LrclibTrack[] = [];
       const nativeTitles: string[] = [];
+      const nativeArtists: string[] = [];
+      const nativePairs: Array<[string, string]> = [];
+      const secondaryQueries: string[] = [];
+      const trace: string[] = [];
       let descriptionText = '';
       let resolvedMeta: {
         originalTitle: string;
@@ -349,6 +359,12 @@ async function startServer() {
         if (ytNative.descriptionText) descriptionText = ytNative.descriptionText;
         if (!durationSec && ytNative.durationSec) durationSec = ytNative.durationSec;
         if (ytNative.originalTitle) nativeTitles.push(ytNative.originalTitle);
+        if (ytNative.originalArtist) nativeArtists.push(ytNative.originalArtist);
+        nativePairs.push(...ytNative.nativePairs);
+        secondaryQueries.push(...ytNative.queries);
+        if (ytNative.queries.length > 0) {
+          trace.push(`YT page cues: ${ytNative.queries.slice(0, 3).join(' | ')}`);
+        }
 
         for (const q of ytNative.queries.slice(0, 4)) {
           const found = await queryLrclibSearch(q);
@@ -372,6 +388,14 @@ async function startServer() {
       // Also extract native cues directly from rawTitle if present
       const titleExtracted = extractNativeQueriesFromText(rawTitle);
       if (titleExtracted.originalTitle) nativeTitles.push(titleExtracted.originalTitle);
+      if (titleExtracted.originalArtist) nativeArtists.push(titleExtracted.originalArtist);
+      nativePairs.push(...titleExtracted.nativePairs);
+      secondaryQueries.push(...titleExtracted.queries);
+      if (titleExtracted.originalTitle) {
+        trace.push(
+          `Title parsed: "${titleExtracted.originalTitle}"${titleExtracted.originalArtist ? ` — ${titleExtracted.originalArtist}` : ''}`
+        );
+      }
       for (const q of titleExtracted.queries.slice(0, 3)) {
         const found = await queryLrclibSearch(q);
         allCandidates.push(...found);
@@ -400,24 +424,84 @@ async function startServer() {
         }
       }
 
-      // 3. Fallback to /api/search with the provided title/query if we still lack native synced lyrics
-      const hasNativeSyncedYet = allCandidates.some(
-        (t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics)
-      );
-      if (!preferNative || !hasNativeSyncedYet) {
+      // 3. Check whether LRCLIB already returned a duration-matched, title-matched synced LRC
+      const normForTitleMatch = (s: string) =>
+        s
+          .replace(/\s*[\(（\[【].*?[\)）\]】]\s*/g, '')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, '');
+      const getExpectedTitles = () =>
+        Array.from(
+          new Set(
+            nativeTitles
+              .map(normForTitleMatch)
+              .filter((s) => s.length >= 2 || (s.length === 1 && hasNativeAsianScript(s)))
+          )
+        );
+      const hasNativeSyncedYet = () => {
+        const expectedTitleCandidates = getExpectedTitles();
+        return allCandidates.some((t) => {
+          if (!t.syncedLyrics) return false;
+          if (preferNative && !hasNativeAsianScript(t.syncedLyrics)) return false;
+          if (durationSec && t.duration && Math.abs(t.duration - durationSec) > 12) return false;
+          if (expectedTitleCandidates.length > 0) {
+            const candTrack = normForTitleMatch(t.trackName || '');
+            const matchesTitle = expectedTitleCandidates.some(
+              (exp) =>
+                candTrack === exp ||
+                (exp.length >= 2 && candTrack.includes(exp)) ||
+                (exp.length >= 2 &&
+                  candTrack.length >= Math.max(2, Math.ceil(exp.length * 0.5)) &&
+                  exp.includes(candTrack))
+            );
+            if (!matchesTitle) return false;
+          }
+          return true;
+        });
+      };
+
+      if (!preferNative || !hasNativeSyncedYet()) {
         const initialQuery = queryFallback || [artistName, trackName].filter(Boolean).join(' ');
         if (initialQuery) {
           const found = await queryLrclibSearch(initialQuery);
           allCandidates.push(...found);
+          secondaryQueries.push(initialQuery);
         }
       }
 
-      // 4. Smart Gemini native-title resolution fallback when zero matches OR subtitled upload has no native synced LRC
+      // 4. Multi-source synced LRC fallback (Kugou + NetEase Cloud Music over HTTPS)
+      if (!hasNativeSyncedYet() && (nativeTitles.length > 0 || secondaryQueries.length > 0)) {
+        const combinedTitleArtist =
+          nativeTitles[0] && nativeArtists[0] ? `${nativeTitles[0]} ${nativeArtists[0]}` : '';
+        const prioritized = Array.from(
+          new Set(
+            [
+              combinedTitleArtist,
+              ...nativeTitles.filter((t) => t.length >= 2),
+              ...secondaryQueries.filter((q) => q.length <= 42),
+              ...secondaryQueries.filter((q) => q.length > 42),
+            ].filter(Boolean)
+          )
+        );
+        trace.push(`LRCLIB had no exact synced match — querying Kugou + NetEase (${prioritized[0] || ''})`);
+        const secondaryHits = await searchSecondarySyncedProviders(prioritized, durationSec);
+        if (secondaryHits.length > 0) {
+          allCandidates.push(...secondaryHits);
+          trace.push(`Kugou/NetEase returned ${secondaryHits.length} synced track(s)`);
+          if (!resolvedMeta && nativeTitles[0]) {
+            resolvedMeta = {
+              originalTitle: nativeTitles[0],
+              originalArtist: nativeArtists[0] || secondaryHits[0].artistName,
+              matchedQuery: prioritized[0] || nativeTitles[0],
+            };
+          }
+        }
+      }
+
+      // 5. Smart Gemini native-title resolution fallback when still lacking synced native lyrics
       const needsGeminiResolve =
         rawTitle &&
-        (allCandidates.length === 0 ||
-          (preferNative &&
-            !allCandidates.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))));
+        (allCandidates.length === 0 || (preferNative && !hasNativeSyncedYet()));
 
       if (needsGeminiResolve) {
         const resolved = await resolveLocalizedTitleWithGemini(
@@ -425,26 +509,30 @@ async function startServer() {
         );
         if (resolved) {
           if (resolved.originalTitle) nativeTitles.push(resolved.originalTitle);
+          if (resolved.originalArtist) nativeArtists.push(resolved.originalArtist);
+          trace.push(`Gemini resolved native title: ${resolved.originalTitle} — ${resolved.originalArtist}`);
+          const titlePlusArtist = `${resolved.originalTitle} ${resolved.originalArtist}`.trim();
           const queries = Array.from(
             new Set([
+              titlePlusArtist,
+              resolved.originalTitle.length >= 2 ? resolved.originalTitle : '',
               ...resolved.searchQueries,
-              resolved.originalTitle,
-              `${resolved.originalArtist} ${resolved.originalTitle}`.trim(),
             ])
           ).filter(Boolean);
 
-          for (const q of queries.slice(0, 4)) {
-            const found = await queryLrclibSearch(q);
-            if (found.length > 0) {
-              allCandidates.push(...found);
-              if (found.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))) {
-                resolvedMeta = {
-                  originalTitle: resolved.originalTitle,
-                  originalArtist: resolved.originalArtist,
-                  matchedQuery: q,
-                };
-                break;
-              }
+          for (const q of queries.slice(0, 3)) {
+            const [lrcFound, secFound] = await Promise.all([
+              queryLrclibSearch(q),
+              searchSecondarySyncedProviders([q], durationSec),
+            ]);
+            allCandidates.push(...lrcFound, ...secFound);
+            if (hasNativeSyncedYet()) {
+              resolvedMeta = {
+                originalTitle: resolved.originalTitle,
+                originalArtist: resolved.originalArtist,
+                matchedQuery: q,
+              };
+              break;
             }
           }
         }
@@ -455,23 +543,32 @@ async function startServer() {
         descriptionText,
         durationSec,
         nativeTitles,
+        nativeArtists,
+        nativePairs,
         preferNativeScript: preferNative,
       });
 
+      if (ranked.match) {
+        trace.push(
+          `Selected [${(ranked.match.provider || 'lrclib').toUpperCase()}] ${ranked.match.trackName} — ${ranked.match.artistName} (${ranked.match.isSynced ? 'synced' : 'plain'})`
+        );
+      }
+
       res.json({
         match: ranked.match,
-        candidates: ranked.candidates.slice(0, 15),
+        candidates: ranked.candidates.slice(0, 18),
         resolvedMeta,
         noNativeSyncedReason: ranked.noNativeSyncedReason,
+        trace,
       });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to reach lrclib.net.',
+        error: err instanceof Error ? err.message : 'Failed to reach lyrics providers.',
       });
     }
   });
 
-  // LRCLIB broad manual search endpoint (with duration delta & native-script metadata)
+  // Broad multi-provider manual search endpoint (LRCLIB + Kugou + NetEase)
   app.get('/api/lrclib/search', async (req, res) => {
     const q = String(req.query.q ?? '').trim();
     const durationSec = req.query.duration ? Number(req.query.duration) : undefined;
@@ -481,16 +578,20 @@ async function startServer() {
     }
 
     try {
-      const rawList = await queryLrclibSearch(q);
-      const ranked = rankLrclibCandidates(rawList, {
+      const validDuration = durationSec && Number.isFinite(durationSec) ? durationSec : undefined;
+      const [lrclibList, secondaryList] = await Promise.all([
+        queryLrclibSearch(q),
+        searchSecondarySyncedProviders([q], validDuration),
+      ]);
+      const ranked = rankLrclibCandidates([...lrclibList, ...secondaryList], {
         rawTitle: q,
-        durationSec: durationSec && Number.isFinite(durationSec) ? durationSec : undefined,
+        durationSec: validDuration,
         preferNativeScript: false,
       });
-      res.json({ results: ranked.candidates.slice(0, 15) });
+      res.json({ results: ranked.candidates.slice(0, 18) });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to search lrclib.net.',
+        error: err instanceof Error ? err.message : 'Failed to search lyrics providers.',
       });
     }
   });
@@ -816,6 +917,192 @@ async function startServer() {
 
       const parsed = JSON.parse(rawText);
       res.json({ ...parsed, usedModel });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Interactive click-any-word breakdown endpoint
+  app.post('/api/lookup/word', async (req, res) => {
+    try {
+      getApiKey();
+      const {
+        word,
+        line = '',
+        targetLanguage = 'English',
+        trackTitle = '',
+        model = 'auto',
+      } = req.body as {
+        word?: string;
+        line?: string;
+        targetLanguage?: string;
+        trackTitle?: string;
+        model?: string;
+      };
+
+      const cleanedWord = String(word ?? '').trim();
+      if (!cleanedWord) {
+        res.status(400).json({ error: 'word is required.' });
+        return;
+      }
+
+      const prompt = [
+        trackTitle ? `Song: ${trackTitle}` : '',
+        line ? `Full Lyric Line: ${line}` : '',
+        `Clicked Word/Character: ${cleanedWord}`,
+        `Target Explanation Language: ${targetLanguage}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const { data: interaction, usedModel } = await runWithModelFallback({
+        preferredModel: model,
+        execute: (spec) =>
+          ai.interactions.create({
+            model: spec.id,
+            input: prompt,
+            system_instruction: buildWordBreakdownSystemInstruction(targetLanguage),
+            generation_config: {
+              thinking_level: spec.thinkingLevel,
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: WORD_BREAKDOWN_SCHEMA,
+            },
+            store: false,
+          }),
+      });
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'Empty word lookup response from Gemini.' });
+        return;
+      }
+      const parsed = JSON.parse(rawText);
+      const reading = ensureReliablePronunciation(cleanedWord, parsed.reading || '');
+      res.json({ ...parsed, reading, usedModel });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Mode B (Upgraded): Multimodal rolling 5.5s WAV vocal transcription + pronunciation + translation in ONE atomic call
+  app.post('/api/live/transcribe-chunk', async (req, res) => {
+    const started = Date.now();
+    try {
+      getApiKey();
+      const {
+        audioBase64,
+        targetLanguage = 'English',
+        trackTitle = '',
+        previousLines = [],
+        durationSec = 5.5,
+        model = 'auto',
+      } = req.body as {
+        audioBase64?: string;
+        targetLanguage?: string;
+        trackTitle?: string;
+        previousLines?: string[];
+        durationSec?: number;
+        model?: string;
+      };
+
+      const cleanedBase64 = String(audioBase64 ?? '').trim();
+      if (!cleanedBase64 || cleanedBase64.length < 100) {
+        res.status(400).json({ error: 'audioBase64 WAV payload is required.' });
+        return;
+      }
+
+      const prevContext = Array.isArray(previousLines)
+        ? previousLines.slice(-4).map((l) => String(l).trim()).filter(Boolean)
+        : [];
+
+      const textPrompt = [
+        `Audio clip duration: ${Number(durationSec || 5.5).toFixed(1)} seconds`,
+        prevContext.length > 0
+          ? `Recently captured lines (do NOT repeat these; continue only if new singing is audible):\n${prevContext.map((l, i) => `${i + 1}. ${l}`).join('\n')}`
+          : 'No prior lines captured yet.',
+        `Target translation language: ${targetLanguage}`,
+        'Listen strictly to the attached audio clip. If there is no audible human singing voice (silence or instruments only), return {"detectedLanguage":"None","pronunciationSystem":"None","lines":[]}. Otherwise transcribe every audible sung phrase with offsetSec, native original script, pronunciation, and full translation.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const { data: interaction, usedModel } = await runWithModelFallback({
+        preferredModel: model,
+        execute: (spec) =>
+          ai.interactions.create({
+            model: spec.id,
+            input: [
+              { type: 'text', text: textPrompt },
+              {
+                type: 'audio',
+                mime_type: 'audio/wav',
+                data: cleanedBase64,
+              },
+            ],
+            system_instruction: buildLiveAudioChunkSystemInstruction(targetLanguage),
+            generation_config: {
+              thinking_level: spec.thinkingLevel,
+            },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: LIVE_AUDIO_CHUNK_SCHEMA,
+            },
+            store: false,
+          }),
+      });
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.json({
+          detectedLanguage: 'Auto',
+          pronunciationSystem: 'Auto',
+          lines: [],
+          usedModel,
+          latencyMs: Date.now() - started,
+        });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        detectedLanguage?: string;
+        pronunciationSystem?: string;
+        lines?: Array<{
+          offsetSec?: number;
+          original?: string;
+          pronunciation?: string;
+          translation?: string;
+        }>;
+      };
+
+      const safeLines = (Array.isArray(parsed.lines) ? parsed.lines : [])
+        .map((item) => {
+          const original = String(item.original ?? '').trim();
+          const pronunciation = ensureReliablePronunciation(
+            original,
+            String(item.pronunciation ?? '').trim()
+          );
+          const translation = String(item.translation ?? '').trim();
+          const offsetSec = Math.max(
+            0,
+            Math.min(Number(durationSec || 5.5), Number(item.offsetSec ?? 0) || 0)
+          );
+          return { offsetSec, original, pronunciation, translation };
+        })
+        .filter((item) => item.original.length >= 2);
+
+      res.json({
+        detectedLanguage: parsed.detectedLanguage || 'Auto-detect',
+        pronunciationSystem: parsed.pronunciationSystem || 'Auto',
+        lines: safeLines,
+        usedModel,
+        latencyMs: Date.now() - started,
+      });
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });

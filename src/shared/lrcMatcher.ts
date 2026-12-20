@@ -14,6 +14,25 @@ const REMIX_VARIANT_REGEX =
 const CREDIT_LINE_REGEX =
   /^(trình\s*bày|ca\s*sĩ|sáng\s*tác|lời\s*việt|vietsub|sub|translator|edit|timing|encode|作词|作曲|编曲|演唱|制作人|混音|母带|和声|吉他|录音|监制|词\s*[:：]|曲\s*[:：]|[-—–_·•\s]+$)/i;
 
+const CJK_BOILERPLATE_REGEX =
+  /(動態歌詞|动态歌词|歌詞版|歌词版|純享版|纯享版|完整版|高清|無損|无损|現場版|现场版|官方|高音質|高音质|抖音|快手|熱歌|热歌|鈴聲|铃声|伴奏|翻唱|試聽|试听|音樂|音乐|lyrics?|mv|hd|4k|tiktok|douyin|vietsub|engsub|pinyin|karaoke|official)/i;
+
+const METADATA_LABEL_PREFIX_REGEX =
+  /^(?:chinese|mandarin|japanese|korean|original(?:\s+title)?|song(?:\s+name)?|title|track|artist|singer|performer|ost|tên\s*gốc|tên\s*bài\s*hát|bài\s*hát|ca\s*sĩ|trình\s*bày|nhạc|原唱|歌名|曲名|歌曲|原曲|歌手|演唱)\s*[:：]\s*/i;
+
+function stripMetadataLabelPrefix(text: string): string {
+  return text.replace(METADATA_LABEL_PREFIX_REGEX, '').trim();
+}
+
+function stripBoilerplateBrackets(text: string): string {
+  return text
+    .replace(/[【\[（(《「『]([^】\]）)》」』]{1,42})[】\]）)》」』]/g, (full, inner: string) =>
+      CJK_BOILERPLATE_REGEX.test(inner) ? ' ' : full
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Returns true if text contains Chinese Hanzi, Japanese Kana, or Korean Hangul characters.
  */
@@ -48,22 +67,23 @@ export function extractNativeQueriesFromText(text: string): {
   queries: string[];
   originalTitle?: string;
   originalArtist?: string;
+  nativePairs: Array<[string, string]>;
 } {
   if (!text || !hasNativeAsianScript(text)) {
-    return { queries: [] };
+    return { queries: [], nativePairs: [] };
   }
 
   const lines = text.split(/\r?\n/).slice(0, 10);
   const nativeQueries: string[] = [];
+  const nativePairs: Array<[string, string]> = [];
   let originalTitle: string | undefined;
   let originalArtist: string | undefined;
 
   for (const rawLine of lines) {
-    // Strip hashtags (#周林枫, #nhaccophong) so they don't pollute title extraction
-    const lineWithoutTags = rawLine.replace(/#[^\s#]+/g, ' ').trim();
+    // Strip hashtags (#周林枫) and boilerplate brackets (【動態歌詞Lyrics】, (抖音/TikTok))
+    const lineWithoutTags = stripBoilerplateBrackets(rawLine.replace(/#[^\s#]+/g, ' '));
     if (!lineWithoutTags || !hasNativeAsianScript(lineWithoutTags)) continue;
 
-    // Skip obvious channel/social/credit boilerplate lines unless they contain "Title - Artist"
     if (/^(subscribe|facebook|instagram|tiktok|fanpage|link|email|contact|copyright|©)/i.test(lineWithoutTags)) {
       continue;
     }
@@ -76,56 +96,93 @@ export function extractNativeQueriesFromText(text: string): {
     for (const seg of segments) {
       if (!hasNativeAsianScript(seg)) continue;
 
-      // Extract bracketed native title like 《我借人间二两墨》 or 「夜に駆ける」
       const bracketMatch = seg.match(/[《「『【]([^》」』】]{2,36})[》」』】]/);
-      if (bracketMatch && hasNativeAsianScript(bracketMatch[1])) {
+      if (
+        bracketMatch &&
+        hasNativeAsianScript(bracketMatch[1]) &&
+        !CJK_BOILERPLATE_REGEX.test(bracketMatch[1])
+      ) {
         const inner = bracketMatch[1].trim();
         originalTitle ??= inner;
         nativeQueries.push(inner);
       }
 
-      // Handle "Song Title - Artist" or "Artist - Song Title"
       const dashParts = seg
         .split(/\s*[-–—]\s*/)
         .map((p) => p.replace(/[《》「」『』【】]/g, '').trim())
-        .filter(Boolean);
+        .filter((p) => p.length > 0 && !CJK_BOILERPLATE_REGEX.test(p));
 
       if (dashParts.length >= 2) {
         const p0Native = hasNativeAsianScript(dashParts[0]);
         const p1Native = hasNativeAsianScript(dashParts[1]);
 
-        if (p0Native) {
-          const cleanSong = dashParts[0].replace(/^(原唱|歌名|曲名|歌曲|原曲)\s*[:：]\s*/, '').trim();
-          const cleanArtist = dashParts[1]
-            .replace(/^(原唱|歌手|演唱)\s*[:：]\s*/, '')
+        if (p0Native && p1Native) {
+          const clean0 = stripMetadataLabelPrefix(dashParts[0]);
+          const clean1 = stripMetadataLabelPrefix(dashParts[1])
             .split(/[,，、&x×]/i)[0]
             .trim();
-          if (cleanSong.length >= 2 && cleanSong.length <= 42) {
+          const minOk0 = clean0.length >= 2 || (clean0.length === 1 && hasNativeAsianScript(clean0));
+          const minOk1 = clean1.length >= 2 || (clean1.length === 1 && hasNativeAsianScript(clean1));
+          if (minOk0 && minOk1) {
+            nativeQueries.push(`${clean0} ${clean1}`);
+            if (clean0.length >= 2) nativeQueries.push(clean0);
+            if (clean1.length >= 2) nativeQueries.push(clean1);
+            nativePairs.push([clean0, clean1]);
+            const firstExplicitlyTitle =
+              /^(?:chinese|mandarin|japanese|korean|original|song|title|track|tên\s*gốc|bài\s*hát|歌名|曲名|歌曲|原曲)\s*[:：]/i.test(
+                dashParts[0]
+              );
+            const secondLooksLikeArtistList =
+              firstExplicitlyTitle ||
+              /[,，、&×]/.test(dashParts[1]) ||
+              /^(歌手|演唱|原唱|artist|singer|ca\s*sĩ)\s*[:：]/i.test(dashParts[1]) ||
+              (/[A-Za-z]/.test(clean1) && !/[A-Za-z]/.test(clean0)) ||
+              (clean0.length === 1 && clean1.length >= 2);
+            if (secondLooksLikeArtistList) {
+              originalTitle ??= clean0;
+              originalArtist ??= clean1;
+            } else {
+              originalTitle ??= clean1;
+              originalArtist ??= clean0;
+            }
+          }
+        } else if (p0Native) {
+          const cleanSong = stripMetadataLabelPrefix(dashParts[0]);
+          const cleanArtist = stripMetadataLabelPrefix(dashParts[1])
+            .split(/[,，、&x×]/i)[0]
+            .trim();
+          const songOk = cleanSong.length >= 2 || (cleanSong.length === 1 && hasNativeAsianScript(cleanSong));
+          if (songOk && cleanSong.length <= 42) {
             originalTitle ??= cleanSong;
             if (cleanArtist && cleanArtist.length <= 30) {
               originalArtist ??= cleanArtist;
             }
-            nativeQueries.push(cleanSong);
             if (cleanArtist) {
               nativeQueries.push(`${cleanSong} ${cleanArtist}`);
             }
+            if (cleanSong.length >= 2) {
+              nativeQueries.push(cleanSong);
+            }
           }
-        }
-        if (p1Native && !p0Native) {
-          const cleanSong = dashParts[1].replace(/^(原唱|歌名|曲名|歌曲|原曲)\s*[:：]\s*/, '').trim();
-          if (cleanSong.length >= 2 && cleanSong.length <= 42) {
+        } else if (p1Native) {
+          const cleanSong = stripMetadataLabelPrefix(dashParts[1]);
+          const songOk = cleanSong.length >= 2 || (cleanSong.length === 1 && hasNativeAsianScript(cleanSong));
+          if (songOk && cleanSong.length <= 42) {
             originalTitle ??= cleanSong;
-            nativeQueries.push(cleanSong);
+            if (cleanSong.length >= 2) nativeQueries.push(cleanSong);
           }
         }
       } else {
-        const cleaned = seg
-          .replace(/[《》「」『』【】]/g, '')
-          .replace(/^(原唱|歌名|曲名|歌曲|原曲)\s*[:：]\s*/, '')
-          .trim();
-        if (cleaned.length >= 2 && cleaned.length <= 36 && !CREDIT_LINE_REGEX.test(cleaned)) {
+        const cleaned = stripMetadataLabelPrefix(seg.replace(/[《》「」『』【】]/g, ''));
+        const lenOk = cleaned.length >= 2 || (cleaned.length === 1 && hasNativeAsianScript(cleaned));
+        if (
+          lenOk &&
+          cleaned.length <= 36 &&
+          !CREDIT_LINE_REGEX.test(cleaned) &&
+          !CJK_BOILERPLATE_REGEX.test(cleaned)
+        ) {
           originalTitle ??= cleaned;
-          nativeQueries.push(cleaned);
+          if (cleaned.length >= 2) nativeQueries.push(cleaned);
         }
       }
     }
@@ -135,6 +192,7 @@ export function extractNativeQueriesFromText(text: string): {
     queries: Array.from(new Set(nativeQueries)).slice(0, 8),
     originalTitle,
     originalArtist,
+    nativePairs: nativePairs.slice(0, 4),
   };
 }
 
@@ -170,6 +228,8 @@ export interface RankContext {
   descriptionText?: string;
   durationSec?: number;
   nativeTitles?: string[];
+  nativeArtists?: string[];
+  nativePairs?: Array<[string, string]>;
   preferNativeScript?: boolean;
 }
 
@@ -179,39 +239,92 @@ export interface RankedLrclibResult {
   noNativeSyncedReason?: string;
 }
 
+function detectExpectedScriptFromMetadata(rawTitle: string, descriptionText: string): 'zh' | 'ja' | 'ko' | null {
+  const combined = `${rawTitle} ${descriptionText}`;
+  if (HANGUL_REGEX.test(combined) || /\b(k-?pop|nhạc\s*hàn|korean|hangul)\b/i.test(combined)) {
+    return 'ko';
+  }
+  if (KANA_REGEX.test(combined) || /\b(j-?pop|nhạc\s*nhật|romaji|japanese|anime\s*ost)\b/i.test(combined)) {
+    return 'ja';
+  }
+  if (
+    HANZI_REGEX.test(combined) ||
+    /\b(c-?pop|nhạc\s*trung|nhạc\s*hoa|pinyin|douyin|chinese|mandarin|ost\s*thế\s*giới|cổ\s*phong)\b/i.test(
+      combined
+    )
+  ) {
+    return 'zh';
+  }
+  return null;
+}
+
 /**
- * Deduplicates and ranks LRCLIB candidates across four dimensions:
+ * Deduplicates and ranks multi-provider candidates (LRCLIB, Kugou, NetEase) across four dimensions:
  * 1. Synced LRC availability (strongly preferred over plainLyrics)
- * 2. Native script fidelity (rejects translated fan-sub LRCs on subtitled uploads)
+ * 2. Native script fidelity & language-family guard (rejects fan-subs and wrong-language songs)
  * 3. Video duration proximity (matches exact YouTube edit vs extended/DJ/cover versions)
- * 4. Lyric quality & native title match
+ * 4. Exact song title & artist (including bidirectional A - B pairs) + lyric cleanliness
  */
 export function rankLrclibCandidates(
   rawCandidates: LrclibTrack[],
   context: RankContext
 ): RankedLrclibResult {
-  const byId = new Map<number, LrclibTrack>();
+  const byKey = new Map<string, LrclibTrack>();
   for (const c of rawCandidates) {
     if (!c || (!c.syncedLyrics && !c.plainLyrics)) continue;
-    if (!byId.has(c.id)) {
-      byId.set(c.id, c);
+    const key = `${c.provider || 'lrclib'}:${c.id}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { ...c, provider: c.provider || 'lrclib' });
     }
   }
 
   const preferNative =
     context.preferNativeScript ??
     isSubtitledForeignUpload(context.rawTitle || '', context.descriptionText || '');
+  const expectedScript = detectExpectedScriptFromMetadata(
+    context.rawTitle || '',
+    context.descriptionText || ''
+  );
 
   const videoWantsRemix = REMIX_VARIANT_REGEX.test(context.rawTitle || '');
+  const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
   const normalizedNativeTitles = (context.nativeTitles ?? [])
-    .map((t) => t.trim().toLowerCase())
-    .filter((t) => t.length >= 2);
+    .map((t) => norm(stripMetadataLabelPrefix(t)))
+    .filter((t) => t.length >= 2 || (t.length === 1 && hasNativeAsianScript(t)));
+  const normalizedNativeArtists = (context.nativeArtists ?? [])
+    .map((a) => norm(stripMetadataLabelPrefix(a)))
+    .filter((a) => a.length >= 2);
+  const normalizedPairs = (context.nativePairs ?? [])
+    .map(([a, b]) => [norm(stripMetadataLabelPrefix(a)), norm(stripMetadataLabelPrefix(b))] as const)
+    .filter(
+      ([a, b]) =>
+        (a.length >= 2 || (a.length === 1 && hasNativeAsianScript(a))) &&
+        (b.length >= 2 || (b.length === 1 && hasNativeAsianScript(b)))
+    );
 
-  const scored: LrclibTrack[] = Array.from(byId.values()).map((c) => {
+  const matchesToken = (haystack: string, needle: string) =>
+    haystack === needle ||
+    (needle.length >= 2 && haystack.includes(needle)) ||
+    (needle.length >= 2 &&
+      haystack.length >= Math.max(2, Math.ceil(needle.length * 0.5)) &&
+      needle.includes(haystack));
+
+  const scored: LrclibTrack[] = Array.from(byKey.values()).map((c) => {
     const isSynced = Boolean(c.syncedLyrics && c.syncedLyrics.trim().length > 0);
     const body = c.syncedLyrics || c.plainLyrics || '';
     const nativeChars = countNativeScriptChars(body);
-    const hasNative = nativeChars >= 6 || (nativeChars >= 2 && hasNativeAsianScript(c.trackName || ''));
+    const kanaCount = (body.match(/[\u3040-\u30FF]/g) ?? []).length;
+    const hangulCount = (body.match(/[\uAC00-\uD7AF]/g) ?? []).length;
+    const hanziCount = (body.match(/[\u4E00-\u9FFF]/g) ?? []).length;
+
+    const wrongAsianScript =
+      (expectedScript === 'zh' && (kanaCount >= 6 || hangulCount >= 6)) ||
+      (expectedScript === 'ko' && hangulCount < 4 && (kanaCount >= 6 || hanziCount >= 12)) ||
+      (expectedScript === 'ja' && hangulCount >= 6);
+
+    const hasNative =
+      !wrongAsianScript &&
+      (nativeChars >= 6 || (nativeChars >= 2 && hasNativeAsianScript(c.trackName || '')));
     const meaningfulLines = countMeaningfulLines(body);
     const durationDeltaSec =
       context.durationSec && context.durationSec > 0 && c.duration && c.duration > 0
@@ -220,21 +333,19 @@ export function rankLrclibCandidates(
 
     let score = 0;
 
-    // 1. Synced timestamps are critical for accurate karaoke sync
     score += isSynced ? 120 : 10;
 
-    // 2. Native script fidelity
     if (preferNative) {
       if (hasNative) {
         score += 100;
-        // Bonus for full native lyrics (Chinese Hanzi / Kana / Hangul) rather than 1 line of credit
         if (nativeChars >= 40) score += 25;
       } else {
-        score -= 160;
+        score -= 180;
       }
+    } else if (wrongAsianScript) {
+      score -= 150;
     }
 
-    // 3. Duration proximity against real video duration
     if (typeof durationDeltaSec === 'number') {
       if (durationDeltaSec <= 2) score += 75;
       else if (durationDeltaSec <= 5) score += 55;
@@ -244,19 +355,71 @@ export function rankLrclibCandidates(
       else score -= 55;
     }
 
-    // 4. Exact native title match bonus
-    const lowerTrack = (c.trackName || '').toLowerCase();
-    if (normalizedNativeTitles.some((nt) => lowerTrack.includes(nt) || nt.includes(lowerTrack))) {
-      score += 35;
+    const baseTrackTitle = (c.trackName || '').replace(/\s*[\(（\[【].*?[\)）\]】]\s*/g, '').trim();
+    const normTrack = norm(c.trackName || '');
+    const normBaseTrack = norm(baseTrackTitle);
+    const normArtist = norm(c.artistName || '');
+    const combinedMeta = `${normTrack}${normArtist}`;
+
+    let pairMatched = false;
+    if (normalizedPairs.length > 0) {
+      for (const [pA, pB] of normalizedPairs) {
+        const directExact =
+          (normTrack === pA || normBaseTrack === pA) && matchesToken(normArtist, pB);
+        const swappedExact =
+          (normTrack === pB || normBaseTrack === pB) && matchesToken(normArtist, pA);
+        const bothInMeta = matchesToken(combinedMeta, pA) && matchesToken(combinedMeta, pB);
+        if (directExact || swappedExact) {
+          score += 155;
+          pairMatched = true;
+          break;
+        } else if (bothInMeta) {
+          score += 125;
+          pairMatched = true;
+          break;
+        }
+      }
     }
 
-    // 5. Penalize remix/DJ/instrumental/cover variants unless the video itself asks for one
+    if (!pairMatched && normalizedNativeTitles.length > 0) {
+      const exactTitleHit = normalizedNativeTitles.some(
+        (nt) => normTrack === nt || normBaseTrack === nt
+      );
+      const partialTitleHit =
+        !exactTitleHit &&
+        normalizedNativeTitles.some(
+          (nt) =>
+            (nt.length >= 2 && normTrack.includes(nt)) ||
+            (nt.length >= 2 &&
+              normTrack.length >= Math.max(2, Math.ceil(nt.length * 0.5)) &&
+              nt.includes(normTrack))
+        );
+      if (exactTitleHit) {
+        score += 110;
+      } else if (partialTitleHit) {
+        score += 75;
+      } else {
+        score -= 75;
+      }
+    }
+
+    if (!pairMatched && normalizedNativeArtists.length > 0 && normArtist) {
+      const artistHit = normalizedNativeArtists.some(
+        (na) => normArtist.includes(na) || na.includes(normArtist)
+      );
+      if (artistHit) score += 35;
+    }
+
+    // Prefer clean canonical track titles over messy numbered/underscored scraper filenames
+    if (/^\d{3,}[.\-_]/.test(c.trackName || '') || /_$/.test((c.trackName || '').trim())) {
+      score -= 12;
+    }
+
     const candidateLabel = `${c.trackName || ''} ${c.artistName || ''} ${c.albumName || ''}`;
     if (!videoWantsRemix && REMIX_VARIANT_REGEX.test(candidateLabel)) {
       score -= 40;
     }
 
-    // 6. Lyric line density / cleanliness
     if (meaningfulLines >= 12) score += 15;
     else if (meaningfulLines < 5) score -= 35;
 

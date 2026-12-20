@@ -1,9 +1,14 @@
-import { LIVE_SESSION_ROLLOVER_MS } from '../shared/geminiSchemas.ts';
-import { generateLocalPinyinLine } from '../shared/localPronunciation.ts';
-import type { AnnotatedLine, LiveSessionStatus } from '../shared/types.ts';
-import { annotateSingleLiveLine } from './apiClient.ts';
+import {
+  RollingPcmWindowBuffer,
+  connectWithVocalFilter,
+  isDuplicateLiveLine,
+  type EmittedAudioWindow,
+} from '../shared/liveAudioWindow.ts';
+import { formatTimestamp } from '../shared/lrcParser.ts';
+import type { AnnotatedLine, LiveDebugLogEntry, LiveSessionStatus } from '../shared/types.ts';
+import { transcribeLiveAudioChunk } from './apiClient.ts';
 
-export type LiveAudioInputSource = 'microphone' | 'media-element';
+export type LiveAudioInputSource = 'tab-audio' | 'media-element' | 'microphone';
 
 export interface LiveAudioBridgeCallbacks {
   onStatusChange: (status: LiveSessionStatus, error?: string, reconnectCount?: number) => void;
@@ -13,40 +18,44 @@ export interface LiveAudioBridgeCallbacks {
     meta?: { detectedLanguage: string; pronunciationSystem: string }
   ) => void;
   onAudioLevel?: (rms: number) => void;
+  onDebugLog?: (entry: LiveDebugLogEntry) => void;
 }
 
-function int16BufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
+export interface LiveStartOptions {
+  mediaElement?: HTMLMediaElement | null;
+  trackTitle?: string;
+  getVideoTimeMs?: () => number;
+  getIsPaused?: () => boolean;
 }
 
 /**
- * Streams 16 kHz mono 16-bit PCM audio from either the user's microphone or a playing
- * HTMLMediaElement via AudioWorkletNode -> WebSocket (/ws/transcribe-live) -> gemini-3.5-transcribe-live.
- * Reconnects proactively before the 10-minute Live API session limit and annotates finalized lines
- * with the previous 2 lines of lyrical context via gemini-4-hydrogen.
+ * Rolling vocal-focused multimodal audio bridge for Web Preview:
+ * - Captures direct browser tab / player audio (YouTube, Spotify, etc. via getDisplayMedia),
+ *   local HTMLMediaElement, or optional microphone.
+ * - Filters ONLY the analysis branch with vocal-presence EQ (140Hz HPF, +5dB @ 1.8kHz, 7.2kHz LPF).
+ * - Buffers overlapping 5.5s WAV windows anchored to the real player clock and calls
+ *   POST /api/live/transcribe-chunk for simultaneous transcription + pronunciation + translation.
  */
 export class LiveAudioBridge {
-  private ws: WebSocket | null = null;
   private audioCtx: AudioContext | null = null;
   private workletNode: AudioWorkletNode | null = null;
-  private micStream: MediaStream | null = null;
+  private captureStream: MediaStream | null = null;
   private mediaSourceNode: MediaStreamAudioSourceNode | MediaElementAudioSourceNode | null = null;
-  private rolloverTimer: number | null = null;
+  private filterNodes: AudioNode[] = [];
+  private windowBuffer: RollingPcmWindowBuffer | null = null;
+  private clockTimer: number | null = null;
+
   private isRunning = false;
-  private reconnectCount = 0;
-  private startedAtMs = 0;
+  private isDraining = false;
+  private pendingWindows: EmittedAudioWindow[] = [];
   private recentFinalLines: string[] = [];
   private targetLanguage = 'English';
   private modelPreference = 'auto';
+  private trackTitle = '';
+  private getVideoTimeMs?: () => number;
+  private getIsPaused?: () => boolean;
   private callbacks: LiveAudioBridgeCallbacks;
 
-  // Keep MediaElementAudioSourceNode cached per element since createMediaElementSource can only be called once
   private static elementSourceCache = new WeakMap<
     HTMLMediaElement,
     { ctx: AudioContext; source: MediaElementAudioSourceNode }
@@ -54,6 +63,22 @@ export class LiveAudioBridge {
 
   constructor(callbacks: LiveAudioBridgeCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  private emitLog(
+    stage: LiveDebugLogEntry['stage'],
+    level: LiveDebugLogEntry['level'],
+    message: string,
+    detail?: string
+  ): void {
+    this.callbacks.onDebugLog?.({
+      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      stage,
+      level,
+      message,
+      detail,
+    });
   }
 
   setTargetLanguage(lang: string): void {
@@ -64,269 +89,303 @@ export class LiveAudioBridge {
     this.modelPreference = model;
   }
 
+  setTrackTitle(title: string): void {
+    this.trackTitle = title;
+  }
+
   async start(
     sourceType: LiveAudioInputSource,
     targetLanguage: string,
-    mediaElement?: HTMLMediaElement | null
+    options?: LiveStartOptions | HTMLMediaElement | null
   ): Promise<void> {
     this.stop();
     this.isRunning = true;
-    this.reconnectCount = 0;
     this.recentFinalLines = [];
+    this.pendingWindows = [];
     this.targetLanguage = targetLanguage;
-    this.startedAtMs = Date.now();
+
+    const opts: LiveStartOptions =
+      options && 'tagName' in options ? { mediaElement: options } : (options ?? {});
+
+    this.trackTitle = opts.trackTitle || '';
+    this.getVideoTimeMs = opts.getVideoTimeMs;
+    this.getIsPaused = opts.getIsPaused;
+
+    const initialVideoMs = this.getVideoTimeMs ? this.getVideoTimeMs() : 0;
+    this.windowBuffer = new RollingPcmWindowBuffer({
+      stepSec: 4.5,
+      overlapSec: 1.0,
+      minRmsThreshold: 0.004,
+      initialVideoMs,
+    });
+
     this.callbacks.onStatusChange('connecting', undefined, 0);
+    this.emitLog(
+      'audio',
+      'info',
+      `Starting Live Capture (${sourceType === 'tab-audio' ? 'Browser Tab / Player Audio' : sourceType === 'media-element' ? 'Local Audio Player' : 'Microphone'})`,
+      `Anchored at ${formatTimestamp(initialVideoMs)} · Target: ${targetLanguage}`
+    );
 
     try {
-      await this.setupAudioPipeline(sourceType, mediaElement);
-      await this.openWebSocket();
+      await this.setupAudioPipeline(sourceType, opts.mediaElement);
+      this.startClockSync();
+      this.callbacks.onStatusChange('listening', undefined, 0);
+      this.callbacks.onInterimText('Listening for singing vocals (5.5s rolling vocal window)...');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to start live audio listening.';
+      const msg = err instanceof Error ? err.message : 'Unable to start live audio capture.';
+      this.emitLog('audio', 'error', 'Audio capture failed to start', msg);
       this.stop();
-      this.callbacks.onStatusChange('error', msg, this.reconnectCount);
+      this.callbacks.onStatusChange('error', msg, 0);
     }
+  }
+
+  private startClockSync(): void {
+    if (this.clockTimer) window.clearInterval(this.clockTimer);
+    this.clockTimer = window.setInterval(() => {
+      if (!this.isRunning || !this.windowBuffer) return;
+      const ms = this.getVideoTimeMs ? this.getVideoTimeMs() : undefined;
+      const paused = this.getIsPaused ? this.getIsPaused() : false;
+      if (typeof ms === 'number' && Number.isFinite(ms)) {
+        this.windowBuffer.syncClock(ms, paused);
+      }
+    }, 500);
   }
 
   private async setupAudioPipeline(
     sourceType: LiveAudioInputSource,
     mediaElement?: HTMLMediaElement | null
   ): Promise<void> {
-    if (sourceType === 'microphone') {
-      this.micStream = await navigator.mediaDevices.getUserMedia({
+    if (sourceType === 'tab-audio') {
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        throw new Error('This browser does not support capturing tab/system audio.');
+      }
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        } as MediaTrackConstraints,
+      });
+
+      // Immediately release video tracks — we only want pure digital tab/player audio
+      for (const vt of displayStream.getVideoTracks()) {
+        vt.stop();
+        displayStream.removeTrack(vt);
+      }
+
+      const audioTracks = displayStream.getAudioTracks();
+      if (audioTracks.length === 0) {
+        throw new Error(
+          'No tab audio track shared. Select a YouTube/Spotify Chrome tab and enable "Also share tab audio".'
+        );
+      }
+
+      audioTracks[0].addEventListener('ended', () => {
+        if (this.isRunning) {
+          this.emitLog('audio', 'warn', 'Shared browser tab audio stream ended');
+          this.stop();
+          this.callbacks.onStatusChange('idle');
+        }
+      });
+
+      this.captureStream = displayStream;
+      this.audioCtx = new AudioContext();
+      this.mediaSourceNode = this.audioCtx.createMediaStreamSource(displayStream);
+      this.emitLog(
+        'audio',
+        'success',
+        `Connected tab audio: "${audioTracks[0].label || 'Browser Tab'}"`,
+        `Sample rate ${this.audioCtx.sampleRate} Hz -> 16 kHz Vocal-EQ WAV`
+      );
+    } else if (sourceType === 'microphone') {
+      this.captureStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           channelCount: 1,
         },
+        video: false,
       });
       this.audioCtx = new AudioContext();
-      await this.audioCtx.audioWorklet.addModule('/pcm-worklet.js');
-      const source = this.audioCtx.createMediaStreamSource(this.micStream);
-      this.mediaSourceNode = source;
-
-      this.workletNode = new AudioWorkletNode(this.audioCtx, 'lyriclens-pcm-processor');
-      this.workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-        this.handlePcmChunk(event.data);
-      };
-      source.connect(this.workletNode);
-      // Do NOT connect mic directly to destination to avoid acoustic feedback
-      return;
-    }
-
-    // Media element capture: ALWAYS keep audio routed to audioContext.destination so user hears the music
-    if (!mediaElement) {
-      throw new Error('No media player element available for live capture.');
-    }
-
-    const existing = LiveAudioBridge.elementSourceCache.get(mediaElement);
-    if (existing) {
-      this.audioCtx = existing.ctx;
-      this.mediaSourceNode = existing.source;
+      this.mediaSourceNode = this.audioCtx.createMediaStreamSource(this.captureStream);
+      this.emitLog('audio', 'success', 'Connected microphone input', `Sample rate ${this.audioCtx.sampleRate} Hz`);
+    } else {
+      if (!mediaElement) {
+        throw new Error('No playable local audio element found.');
+      }
+      const cached = LiveAudioBridge.elementSourceCache.get(mediaElement);
+      if (cached) {
+        this.audioCtx = cached.ctx;
+        this.mediaSourceNode = cached.source;
+      } else {
+        this.audioCtx = new AudioContext();
+        this.mediaSourceNode = this.audioCtx.createMediaElementSource(mediaElement);
+        this.mediaSourceNode.connect(this.audioCtx.destination);
+        LiveAudioBridge.elementSourceCache.set(mediaElement, {
+          ctx: this.audioCtx,
+          source: this.mediaSourceNode,
+        });
+      }
       if (this.audioCtx.state === 'suspended') {
         await this.audioCtx.resume();
       }
-    } else {
-      const ctx = new AudioContext();
-      const source = ctx.createMediaElementSource(mediaElement);
-      // Critical passthrough so music continues playing cleanly to speakers
-      source.connect(ctx.destination);
-      LiveAudioBridge.elementSourceCache.set(mediaElement, { ctx, source });
-      this.audioCtx = ctx;
-      this.mediaSourceNode = source;
+      this.emitLog('audio', 'success', 'Connected local media element audio');
     }
 
     await this.audioCtx.audioWorklet.addModule('/pcm-worklet.js');
     this.workletNode = new AudioWorkletNode(this.audioCtx, 'lyriclens-pcm-processor');
+
     this.workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-      this.handlePcmChunk(event.data);
-    };
-    this.mediaSourceNode.connect(this.workletNode);
-  }
+      if (!this.isRunning || !this.windowBuffer) return;
+      const pcmBuf = event.data;
 
-  private handlePcmChunk(buffer: ArrayBuffer): void {
-    if (!this.isRunning) return;
-
-    // Compute simple RMS meter level for subtle audio activity bar
-    if (this.callbacks.onAudioLevel) {
-      const samples = new Int16Array(buffer);
-      let sumSq = 0;
-      for (let i = 0; i < samples.length; i += 4) {
-        const norm = samples[i] / 32768;
-        sumSq += norm * norm;
-      }
-      const rms = Math.sqrt(sumSq / Math.max(1, samples.length / 4));
-      this.callbacks.onAudioLevel(Math.min(1, rms * 3.5));
-    }
-
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      const base64 = int16BufferToBase64(buffer);
-      this.ws.send(JSON.stringify({ type: 'audio', data: base64 }));
-    }
-  }
-
-  private openWebSocket(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws/transcribe-live`;
-      const ws = new WebSocket(wsUrl);
-      this.ws = ws;
-      let settled = false;
-
-      ws.onopen = () => {
-        this.scheduleRollover();
-        if (!settled) {
-          settled = true;
-          resolve();
+      if (this.callbacks.onAudioLevel) {
+        const samples = new Int16Array(pcmBuf);
+        let sum = 0;
+        for (let i = 0; i < samples.length; i += 4) {
+          const n = samples[i] / 32768;
+          sum += n * n;
         }
-      };
+        const rms = Math.sqrt(sum / Math.max(1, samples.length / 4));
+        this.callbacks.onAudioLevel(Math.min(1, rms * 3.5));
+      }
 
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as {
-            type: string;
-            status?: LiveSessionStatus;
-            text?: string;
-            message?: string;
-          };
-
-          if (msg.type === 'status' && msg.status) {
-            this.callbacks.onStatusChange(msg.status, undefined, this.reconnectCount);
-          } else if (msg.type === 'interim' && typeof msg.text === 'string') {
-            this.callbacks.onInterimText(msg.text);
-          } else if (msg.type === 'final' && typeof msg.text === 'string') {
-            const finalized = msg.text.trim();
-            if (finalized) {
-              this.callbacks.onInterimText('');
-              void this.processFinalizedLine(finalized);
-            }
-          } else if (msg.type === 'error') {
-            this.callbacks.onStatusChange('error', msg.message || 'Live transcription error', this.reconnectCount);
-          } else if (msg.type === 'closed' && this.isRunning) {
-            void this.rolloverSession();
+      const readyWindow = this.windowBuffer.pushPcm(pcmBuf);
+      if (readyWindow) {
+        if (this.pendingWindows.length >= 2) {
+          const dropped = this.pendingWindows.shift();
+          if (dropped) {
+            this.emitLog(
+              'audio',
+              'warn',
+              `Dropped backlog window @ ${formatTimestamp(dropped.windowStartVideoMs)} to stay live`
+            );
           }
-        } catch {
-          // Ignore invalid JSON frames
         }
-      };
-
-      ws.onerror = () => {
-        if (!settled) {
-          settled = true;
-          reject(new Error('Failed to connect to live transcription WebSocket.'));
-        }
-      };
-
-      ws.onclose = () => {
-        if (this.isRunning && this.ws === ws) {
-          void this.rolloverSession();
-        }
-      };
-    });
-  }
-
-  private scheduleRollover(): void {
-    if (this.rolloverTimer) {
-      window.clearTimeout(this.rolloverTimer);
-    }
-    // Proactively reconnect at 9m 15s before Gemini Live's 10-minute session cap
-    this.rolloverTimer = window.setTimeout(() => {
-      if (this.isRunning) {
-        void this.rolloverSession();
+        this.pendingWindows.push(readyWindow);
+        void this.drainWindowQueue();
       }
-    }, LIVE_SESSION_ROLLOVER_MS);
-  }
-
-  private async rolloverSession(): Promise<void> {
-    if (!this.isRunning) return;
-    this.reconnectCount += 1;
-    this.callbacks.onStatusChange('reconnecting', undefined, this.reconnectCount);
-    const oldWs = this.ws;
-    this.ws = null;
-    try {
-      oldWs?.close();
-    } catch {
-      // Ignore
-    }
-
-    await new Promise((r) => setTimeout(r, 350));
-    if (!this.isRunning) return;
-
-    try {
-      await this.openWebSocket();
-    } catch (err) {
-      this.callbacks.onStatusChange(
-        'error',
-        err instanceof Error ? err.message : 'Reconnect failed.',
-        this.reconnectCount
-      );
-    }
-  }
-
-  private async processFinalizedLine(originalText: string): Promise<void> {
-    const id = `live-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const startTimeMs = Math.max(0, Date.now() - this.startedAtMs);
-    const previousTwo = this.recentFinalLines.slice(-2);
-    this.recentFinalLines.push(originalText);
-
-    // Emit line immediately (with instant local Pinyin for Chinese) so the overlay has zero perceived latency
-    const instantPinyin = generateLocalPinyinLine(originalText);
-    const baseLine: AnnotatedLine = {
-      id,
-      startTimeMs,
-      original: originalText,
-      pronunciation: instantPinyin,
-      translation: '',
-      isFinal: true,
     };
-    this.callbacks.onFinalizedLine(baseLine);
+
+    this.filterNodes = connectWithVocalFilter(
+      this.audioCtx,
+      this.mediaSourceNode,
+      this.workletNode
+    );
+  }
+
+  private async drainWindowQueue(): Promise<void> {
+    if (this.isDraining || !this.isRunning) return;
+    this.isDraining = true;
 
     try {
-      const annotation = await annotateSingleLiveLine({
-        line: originalText,
-        previousLines: previousTwo,
-        targetLanguage: this.targetLanguage,
-        model: this.modelPreference,
-      });
+      while (this.isRunning && this.pendingWindows.length > 0) {
+        const win = this.pendingWindows.shift()!;
+        const tsLabel = formatTimestamp(win.windowStartVideoMs);
+        this.callbacks.onInterimText(`Transcribing & translating vocals (${tsLabel})...`);
+        this.emitLog(
+          'gemini',
+          'info',
+          `Sending ${win.durationSec}s vocal WAV @ ${tsLabel}`,
+          `RMS ${win.rms.toFixed(4)} · ${Math.round(win.wavBase64.length / 1024)} KB base64`
+        );
 
-      this.callbacks.onFinalizedLine(
-        {
-          ...baseLine,
-          pronunciation: annotation.pronunciation?.trim() || instantPinyin,
-          translation: annotation.translation,
-        },
-        {
-          detectedLanguage: annotation.detectedLanguage,
-          pronunciationSystem: annotation.pronunciationSystem,
+        try {
+          const res = await transcribeLiveAudioChunk({
+            audioBase64: win.wavBase64,
+            targetLanguage: this.targetLanguage,
+            trackTitle: this.trackTitle,
+            previousLines: this.recentFinalLines.slice(-4),
+            durationSec: win.durationSec,
+            model: this.modelPreference,
+          });
+
+          if (!this.isRunning) return;
+
+          if (res.lines.length > 0) {
+            let emittedCount = 0;
+            let dedupedCount = 0;
+            for (const item of res.lines) {
+              if (isDuplicateLiveLine(item.original, this.recentFinalLines)) {
+                dedupedCount++;
+                continue;
+              }
+              this.recentFinalLines.push(item.original);
+              emittedCount++;
+
+              const startTimeMs = Math.max(
+                0,
+                Math.round(win.windowStartVideoMs + item.offsetSec * 1000)
+              );
+              const line: AnnotatedLine = {
+                id: `live-${startTimeMs}-${Math.random().toString(36).slice(2, 6)}`,
+                startTimeMs,
+                original: item.original,
+                pronunciation: item.pronunciation,
+                translation: item.translation,
+                isFinal: true,
+              };
+
+              this.callbacks.onFinalizedLine(line, {
+                detectedLanguage: res.detectedLanguage,
+                pronunciationSystem: res.pronunciationSystem,
+              });
+            }
+            this.emitLog(
+              'gemini',
+              'success',
+              `Captured ${emittedCount} line(s) @ ${tsLabel}${dedupedCount ? ` (${dedupedCount} overlap skipped)` : ''}`,
+              `${res.usedModel || 'gemini'} · ${res.latencyMs ?? 0}ms · ${res.detectedLanguage}`
+            );
+            this.callbacks.onInterimText('');
+          } else {
+            this.emitLog(
+              'gemini',
+              'info',
+              `Instrumental / no singing vocals @ ${tsLabel}`,
+              `${res.usedModel || 'gemini'} · ${res.latencyMs ?? 0}ms`
+            );
+            this.callbacks.onInterimText(`Instrumental / waiting for vocals (${tsLabel})...`);
+          }
+        } catch (err) {
+          if (!this.isRunning) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          this.emitLog('gemini', 'error', `Chunk @ ${tsLabel} failed`, msg);
+          if (/API_KEY|PERMISSION_DENIED|GEMINI_API_KEY/i.test(msg)) {
+            this.callbacks.onStatusChange('error', msg);
+            this.stop();
+            return;
+          }
+          this.callbacks.onInterimText(`Retrying on next vocal phrase (${tsLabel})...`);
         }
-      );
-    } catch {
-      // Keep original transcribed line (and any local Pinyin) visible even if annotation call fails
+      }
+    } finally {
+      this.isDraining = false;
     }
   }
 
   stop(): void {
     this.isRunning = false;
-    if (this.rolloverTimer) {
-      window.clearTimeout(this.rolloverTimer);
-      this.rolloverTimer = null;
+    this.pendingWindows = [];
+    this.windowBuffer = null;
+
+    if (this.clockTimer) {
+      window.clearInterval(this.clockTimer);
+      this.clockTimer = null;
     }
 
-    if (this.ws) {
-      const socket = this.ws;
-      this.ws = null;
+    for (const node of this.filterNodes) {
       try {
-        socket.close();
+        node.disconnect();
       } catch {
         // Ignore
       }
     }
+    this.filterNodes = [];
 
     if (this.workletNode) {
-      try {
-        this.mediaSourceNode?.disconnect(this.workletNode);
-      } catch {
-        // Ignore
-      }
       try {
         this.workletNode.disconnect();
       } catch {
@@ -335,20 +394,19 @@ export class LiveAudioBridge {
       this.workletNode = null;
     }
 
-    if (this.micStream) {
-      for (const track of this.micStream.getTracks()) {
+    if (this.captureStream) {
+      for (const track of this.captureStream.getTracks()) {
         track.stop();
       }
-      this.micStream = null;
+      this.captureStream = null;
       if (this.audioCtx) {
         void this.audioCtx.close().catch(() => {});
         this.audioCtx = null;
       }
+      this.mediaSourceNode = null;
     }
 
-    this.mediaSourceNode = null;
-    this.callbacks.onAudioLevel?.(0);
     this.callbacks.onInterimText('');
-    this.callbacks.onStatusChange('idle', undefined, this.reconnectCount);
+    this.callbacks.onAudioLevel?.(0);
   }
 }

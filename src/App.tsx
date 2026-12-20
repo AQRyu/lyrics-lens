@@ -3,9 +3,11 @@ import { AudioLines, Square } from 'lucide-react';
 import {
   type AnnotatedLine,
   type AnnotatedTrack,
+  type LiveDebugLogEntry,
   type LiveSessionState,
   type LrcLine,
   type LrclibTrack,
+  type LyricsProvider,
   type OverlayPreferences,
   type PipelineMode,
   type SampleTrack,
@@ -29,6 +31,7 @@ import {
   annotateLyricsBatchStream,
   fetchYouTubeOembed,
   lookupLrclibTrack,
+  lookupWordBreakdown,
   searchLrclib,
 } from './services/apiClient.ts';
 import {
@@ -92,8 +95,8 @@ export default function App() {
   const [noNativeMatchReason, setNoNativeMatchReason] = useState<string | undefined>(undefined);
   const [cachedTracks, setCachedTracks] = useState<AnnotatedTrack[]>(() => listCachedTracks());
 
-  // Mode B: Live Audio Transcription
-  const [liveSource, setLiveSource] = useState<LiveAudioInputSource>('microphone');
+  // Mode B: Live Audio Transcription (default to direct browser tab/player audio, not mic)
+  const [liveSource, setLiveSource] = useState<LiveAudioInputSource>('tab-audio');
   const [liveLines, setLiveLines] = useState<AnnotatedLine[]>([]);
   const [liveMeta, setLiveMeta] = useState<{
     detectedLanguage: string;
@@ -107,6 +110,20 @@ export default function App() {
     reconnectCount: 0,
   });
 
+  // Under-the-hood live logs (opt-in via Logs toggle)
+  const [debugLogs, setDebugLogs] = useState<LiveDebugLogEntry[]>([]);
+
+  const pushDebugLog = useCallback((entry: LiveDebugLogEntry) => {
+    setDebugLogs((prev) => {
+      const next = [...prev, entry];
+      return next.length > 120 ? next.slice(next.length - 120) : next;
+    });
+  }, []);
+
+  const clearDebugLogs = useCallback(() => {
+    setDebugLogs([]);
+  }, []);
+
   // Toast feedback
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -117,6 +134,16 @@ export default function App() {
   const liveBridgeRef = useRef<LiveAudioBridge | null>(null);
   const annotationAbortRef = useRef<AbortController | null>(null);
   const annotationSeqRef = useRef(0);
+  const currentTimeMsRef = useRef(0);
+  const isPlayingRef = useRef(false);
+
+  useEffect(() => {
+    currentTimeMsRef.current = currentTimeMs;
+  }, [currentTimeMs]);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -182,25 +209,25 @@ export default function App() {
       onFinalizedLine: (line, meta) => {
         setLiveLines((prev) => {
           const existingIdx = prev.findIndex((l) => l.id === line.id);
-          if (existingIdx >= 0) {
-            const copy = [...prev];
-            copy[existingIdx] = line;
-            return copy;
-          }
-          return [...prev, line];
+          const next =
+            existingIdx >= 0
+              ? prev.map((item, idx) => (idx === existingIdx ? line : item))
+              : [...prev, line];
+          return next.sort((a, b) => a.startTimeMs - b.startTimeMs);
         });
         if (meta) {
           setLiveMeta(meta);
         }
       },
       onAudioLevel: (rms) => setAudioLevel(rms),
+      onDebugLog: pushDebugLog,
     });
     liveBridgeRef.current = bridge;
     return () => {
       bridge.stop();
       liveBridgeRef.current = null;
     };
-  }, []);
+  }, [pushDebugLog]);
 
   // Run batch annotation on parsed LrcLine[] via SSE stream (immediate raw lyrics + localStorage caching + AbortController)
   const runBatchAnnotation = useCallback(
@@ -213,6 +240,7 @@ export default function App() {
       model?: string;
       forceRefresh?: boolean;
       lrclibId?: number;
+      provider?: LyricsProvider;
       durationSec?: number;
       isTimingEstimated?: boolean;
     }) => {
@@ -264,6 +292,7 @@ export default function App() {
         pronunciationSystem: instantPron.pronunciationSystem,
         targetLanguage: params.targetLanguage,
         lrclibId: params.lrclibId,
+        provider: params.provider || 'lrclib',
         durationSec: params.durationSec,
         isTimingEstimated: params.isTimingEstimated,
         cachedAt: Date.now(),
@@ -320,6 +349,7 @@ export default function App() {
           usedModel: response.usedModel,
           offsetMs: prefs.offsetMs,
           lrclibId: params.lrclibId,
+          provider: params.provider || 'lrclib',
           durationSec: params.durationSec,
           isTimingEstimated: params.isTimingEstimated,
           cachedAt: Date.now(),
@@ -374,6 +404,13 @@ export default function App() {
         });
       }
 
+      const providerLabel =
+        track.provider === 'kugou'
+          ? 'Kugou'
+          : track.provider === 'netease'
+            ? 'NetEase'
+            : 'LRCLIB';
+
       if (track.syncedLyrics) {
         const parsed = parseLrc(track.syncedLyrics);
         await runBatchAnnotation({
@@ -384,6 +421,7 @@ export default function App() {
           targetLanguage,
           forceRefresh: options?.forceRefresh,
           lrclibId: track.id,
+          provider: track.provider || 'lrclib',
           durationSec: track.duration,
           isTimingEstimated: false,
         });
@@ -403,18 +441,19 @@ export default function App() {
           targetLanguage,
           forceRefresh: options?.forceRefresh,
           lrclibId: track.id,
+          provider: track.provider || 'lrclib',
           durationSec: track.duration,
           isTimingEstimated: true,
         });
         notify(
           resolvedNote
-            ? `${resolvedNote} · Using estimated line timing (LRCLIB has plain lyrics only)`
-            : 'Loaded plain lyrics from LRCLIB with estimated pacing — hover a line and click Sync here'
+            ? `${resolvedNote} · Using estimated line timing (${providerLabel} has plain lyrics only)`
+            : `Loaded plain lyrics from ${providerLabel} with estimated pacing — use Tap Sync or hover a line and click Sync here`
         );
         return;
       }
 
-      setErrorMessage('This LRCLIB entry has no lyrics text. Try another result or Live Audio.');
+      setErrorMessage(`This ${providerLabel} entry has no lyrics text. Try another result or Live Audio.`);
     },
     [durationMs, notify, runBatchAnnotation]
   );
@@ -473,17 +512,37 @@ export default function App() {
         }
 
         const cleaned = cleanVideoTitle(resolvedTitle || videoId);
-        const { match, candidates, resolvedMeta, noNativeSyncedReason } = await lookupLrclibTrack({
-          trackName: cleaned.title || resolvedTitle || videoId,
-          artistName: cleaned.artist || undefined,
-          query: cleaned.query,
-          rawTitle: resolvedTitle || videoId,
-          videoId,
-        });
+        const { match, candidates, resolvedMeta, noNativeSyncedReason, trace } =
+          await lookupLrclibTrack({
+            trackName: cleaned.title || resolvedTitle || videoId,
+            artistName: cleaned.artist || undefined,
+            query: cleaned.query,
+            rawTitle: resolvedTitle || videoId,
+            videoId,
+          });
+
+        if (Array.isArray(trace)) {
+          for (const msg of trace) {
+            pushDebugLog({
+              id: `lrc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              ts: Date.now(),
+              stage: 'lrc',
+              level: msg.includes('failed') ? 'warn' : 'info',
+              message: msg,
+            });
+          }
+        }
 
         setLrcResults(candidates);
 
         if (match) {
+          pushDebugLog({
+            id: `lrc-hit-${Date.now()}`,
+            ts: Date.now(),
+            stage: 'lrc',
+            level: 'success',
+            message: `Matched ${match.provider || 'lrclib'}: "${match.trackName}" — ${match.artistName} (${match.syncedLyrics ? 'synced' : 'plain'})`,
+          });
           if (resolvedMeta) {
             setTitleInput(resolvedMeta.originalTitle);
             setArtistInput(resolvedMeta.originalArtist);
@@ -501,17 +560,32 @@ export default function App() {
           setActiveTrack(null);
           setNoNativeMatchReason(
             noNativeSyncedReason ||
-              'No native-language synced LRC found on LRCLIB for this video. Start Live Listening or open Matches to search manually.'
+              'No native-language synced LRC found on LRCLIB, Kugou, or NetEase for this video. Start Live Listening or open Matches to search manually.'
           );
+          pushDebugLog({
+            id: `lrc-miss-${Date.now()}`,
+            ts: Date.now(),
+            stage: 'lrc',
+            level: 'warn',
+            message: noNativeSyncedReason || 'No native synced LRC match found.',
+          });
         }
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : 'Failed to load lyrics for video.');
+        const msg = err instanceof Error ? err.message : 'Failed to load lyrics for video.';
+        setErrorMessage(msg);
+        pushDebugLog({
+          id: `lrc-err-${Date.now()}`,
+          ts: Date.now(),
+          stage: 'lrc',
+          level: 'error',
+          message: msg,
+        });
       } finally {
         setIsSearchingLrc(false);
         setLoadingLabel('');
       }
     },
-    [applyLrclibMatch, notify]
+    [applyLrclibMatch, notify, pushDebugLog]
   );
 
   const handleLoadYouTubeUrl = useCallback(
@@ -782,7 +856,7 @@ export default function App() {
       const trackName = cleaned.title || titleInput.trim();
       const artistName = artistInput.trim() || cleaned.artist;
 
-      const { match, candidates, resolvedMeta } = await lookupLrclibTrack({
+      const { match, candidates, resolvedMeta, trace } = await lookupLrclibTrack({
         trackName,
         artistName: artistName || undefined,
         duration: durationMs > 0 ? Math.round(durationMs / 1000) : undefined,
@@ -790,6 +864,18 @@ export default function App() {
         rawTitle: titleInput,
         videoId: activeYouTube?.videoId,
       });
+
+      if (Array.isArray(trace)) {
+        for (const msg of trace) {
+          pushDebugLog({
+            id: `lrc-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            ts: Date.now(),
+            stage: 'lrc',
+            level: 'info',
+            message: msg,
+          });
+        }
+      }
 
       setLrcResults(candidates);
 
@@ -806,15 +892,15 @@ export default function App() {
         );
       } else {
         setErrorMessage(
-          'No lyrics found on LRCLIB for this query. Try simplifying the title or switch to Live Audio listening.'
+          'No lyrics found on LRCLIB, Kugou, or NetEase for this query. Try simplifying the title or switch to Live Audio listening.'
         );
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'LRCLIB search failed.');
+      setErrorMessage(err instanceof Error ? err.message : 'Lyrics search failed.');
     } finally {
       setIsSearchingLrc(false);
     }
-  }, [titleInput, artistInput, durationMs, activeYouTube, applyLrclibMatch, prefs.targetLanguage]);
+  }, [titleInput, artistInput, durationMs, activeYouTube, applyLrclibMatch, prefs.targetLanguage, pushDebugLog]);
 
   const handleSelectLrclibTrack = useCallback(
     (track: LrclibTrack) => {
@@ -908,12 +994,61 @@ export default function App() {
     setOverlayVisible(true);
     setLiveLines([]);
     const mediaEl = liveSource === 'media-element' ? getActiveMediaElement() : null;
-    await liveBridgeRef.current?.start(liveSource, prefs.targetLanguage, mediaEl);
-  }, [liveSource, getActiveMediaElement, prefs.targetLanguage]);
+    liveBridgeRef.current?.setModelPreference(prefs.modelPreference || 'auto');
+    await liveBridgeRef.current?.start(liveSource, prefs.targetLanguage, {
+      mediaElement: mediaEl,
+      trackTitle: activeYouTube?.title || activeSample?.title || titleInput || '',
+      getVideoTimeMs: () => currentTimeMsRef.current,
+      getIsPaused: () => !isPlayingRef.current,
+    });
+  }, [
+    liveSource,
+    getActiveMediaElement,
+    prefs.modelPreference,
+    prefs.targetLanguage,
+    activeYouTube,
+    activeSample,
+    titleInput,
+  ]);
 
   const handleStopLive = useCallback(() => {
     liveBridgeRef.current?.stop();
   }, []);
+
+  const handleSaveCustomTimings = useCallback(
+    (updatedLines: AnnotatedLine[]) => {
+      if (!activeTrack) return;
+      const updatedTrack: AnnotatedTrack = {
+        ...activeTrack,
+        lines: updatedLines,
+        isTimingEstimated: false,
+        offsetMs: 0,
+        cachedAt: Date.now(),
+      };
+      setActiveTrack(updatedTrack);
+      setCurrentParsedLines(
+        updatedLines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
+      );
+      saveCachedTrack(updatedTrack);
+      setCachedTracks(listCachedTracks());
+      handleUpdatePrefs({ offsetMs: 0 });
+      notify(`Saved custom Tap-to-Sync timings for "${updatedTrack.title}"`);
+    },
+    [activeTrack, handleUpdatePrefs, notify]
+  );
+
+  const handleLookupWord = useCallback(
+    async (params: { word: string; line: string }) => {
+      return lookupWordBreakdown({
+        word: params.word,
+        line: params.line,
+        targetLanguage: prefs.targetLanguage,
+        trackTitle: activeTrack?.title || activeYouTube?.title || titleInput || undefined,
+        model: prefs.modelPreference || 'auto',
+      });
+    },
+    [prefs.targetLanguage, prefs.modelPreference, activeTrack?.title, activeYouTube?.title, titleInput]
+  );
 
   const isLiveRunning =
     liveState.status === 'listening' ||
@@ -927,8 +1062,13 @@ export default function App() {
     return {
       cacheKey: 'live-session',
       videoId: 'live-session',
-      title: 'Live Listening Session',
-      artist: liveSource === 'microphone' ? 'Microphone Capture' : 'Player Audio Capture',
+      title: activeYouTube?.title || activeSample?.title || titleInput || 'Live Listening Session',
+      artist:
+        liveSource === 'tab-audio'
+          ? 'Browser Tab Audio Capture'
+          : liveSource === 'microphone'
+            ? 'Microphone Capture'
+            : 'Local Player Capture',
       source: 'live',
       detectedLanguage: liveMeta.detectedLanguage,
       pronunciationSystem: liveMeta.pronunciationSystem,
@@ -936,7 +1076,17 @@ export default function App() {
       lines: liveLines,
       cachedAt: Date.now(),
     };
-  }, [mode, activeTrack, liveSource, liveMeta, prefs.targetLanguage, liveLines]);
+  }, [
+    mode,
+    activeTrack,
+    activeYouTube,
+    activeSample,
+    titleInput,
+    liveSource,
+    liveMeta,
+    prefs.targetLanguage,
+    liveLines,
+  ]);
 
   // Auto-save finalized Live Mode captures per song when listening to a YouTube/sample song
   useEffect(() => {
@@ -992,6 +1142,7 @@ export default function App() {
         mode === 'lrc' && activeYouTube && !activeTrack && !noNativeMatchReason
           ? 'Load & Save Lyrics for This Song'
           : undefined,
+      debugLogs,
       prefs,
     }),
     [
@@ -1014,6 +1165,7 @@ export default function App() {
       isSearchingLrc,
       isLoadingYouTube,
       loadingLabel,
+      debugLogs,
       prefs,
     ]
   );
@@ -1062,6 +1214,9 @@ export default function App() {
         setLrcResults(results);
         return results;
       },
+      onSaveCustomTimings: mode === 'lrc' ? handleSaveCustomTimings : undefined,
+      onLookupWord: handleLookupWord,
+      onClearDebugLogs: clearDebugLogs,
       onStartLiveMode: () => void handleStartLive(),
       onCopySuccess: notify,
       onClose: () => setOverlayVisible(false),
@@ -1082,6 +1237,9 @@ export default function App() {
       artistInput,
       handleSelectLrclibTrack,
       durationMs,
+      handleSaveCustomTimings,
+      handleLookupWord,
+      clearDebugLogs,
       handleStartLive,
       notify,
     ]
@@ -1242,6 +1400,10 @@ export default function App() {
                 onUploadLocalMedia={handleUploadLocalMedia}
                 onStartLive={() => void handleStartLive()}
                 onStopLive={handleStopLive}
+                debugLogs={debugLogs}
+                showLogs={Boolean(prefs.showLogs)}
+                onToggleLogs={() => handleUpdatePrefs({ showLogs: !prefs.showLogs })}
+                onClearDebugLogs={clearDebugLogs}
               />
             </div>
           </div>

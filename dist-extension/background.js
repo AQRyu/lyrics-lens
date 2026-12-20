@@ -1,5 +1,5 @@
-import { i as searchLrclibManualInExtension, r as fetchLrclibInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-Ck0h1RUY.js";
-import { t as getExtensionApiKey } from "./chunks/storage-CNOnb61m.js";
+import { i as searchLrclibManualInExtension, n as fetchLrclibInExtension, r as lookupWordBreakdownInExtension, t as annotateBatchInExtension } from "./chunks/geminiExtensionClient-BaDbsxne.js";
+import { t as getExtensionApiKey } from "./chunks/storage-CVG8rH70.js";
 // extension/background.ts
 var OFFSCREEN_DOCUMENT_PATH = "offscreen.html";
 var activeLiveTabId = null;
@@ -46,19 +46,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 				const streamId = await new Promise((resolve, reject) => {
 					chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
 						if (chrome.runtime.lastError || !id) {
-							reject(new Error(chrome.runtime.lastError?.message || "Unable to capture audio for this tab."));
+							const rawMsg = chrome.runtime.lastError?.message || "Unable to capture audio for this tab.";
+							const friendly = /not been invoked|activeTab/i.test(rawMsg) ? "Click the LyricLens toolbar icon once on this tab, then click Start Live Tab Capture." : rawMsg;
+							reject(new Error(friendly));
 							return;
 						}
 						resolve(id);
 					});
 				});
 				activeLiveTabId = tabId;
+				let videoTimeMs = typeof message.videoTimeMs === "number" ? message.videoTimeMs : 0;
+				let trackTitle = typeof message.trackTitle === "string" ? message.trackTitle : "";
+				if (!trackTitle || typeof message.videoTimeMs !== "number") try {
+					const info = await chrome.tabs.sendMessage(tabId, { type: "LYRICLENS_GET_PLAYBACK_INFO" });
+					if (typeof info?.videoTimeMs === "number") videoTimeMs = info.videoTimeMs;
+					if (typeof info?.trackTitle === "string" && info.trackTitle) trackTitle = info.trackTitle;
+				} catch {}
 				await chrome.runtime.sendMessage({
 					type: "LYRICLENS_OFFSCREEN_START",
 					streamId,
 					apiKey,
 					targetLanguage: message.targetLanguage || "English",
-					tabId
+					tabId,
+					videoTimeMs,
+					trackTitle
 				});
 				return {
 					ok: true,
@@ -71,9 +82,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 					await chrome.runtime.sendMessage({ type: "LYRICLENS_OFFSCREEN_STOP" });
 				} catch {}
 				return { ok: true };
+			case "LYRICLENS_LIVE_CLOCK":
+				try {
+					await chrome.runtime.sendMessage({
+						type: "LYRICLENS_OFFSCREEN_CLOCK",
+						videoTimeMs: message.videoTimeMs,
+						paused: message.paused,
+						trackTitle: message.trackTitle,
+						targetLanguage: message.targetLanguage
+					});
+				} catch {}
+				return { ok: true };
 			case "LYRICLENS_LIVE_STATUS":
 			case "LYRICLENS_LIVE_INTERIM":
-			case "LYRICLENS_LIVE_FINAL": {
+			case "LYRICLENS_LIVE_FINAL":
+			case "LYRICLENS_DEBUG_LOG": {
 				const targetTab = message.tabId ?? activeLiveTabId;
 				if (typeof targetTab === "number") chrome.tabs.sendMessage(targetTab, message).catch(() => {});
 				return { ok: true };
@@ -111,6 +134,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 						targetLanguage: message.targetLanguage || "English",
 						trackTitle: message.trackTitle,
 						artist: message.artist
+					})
+				};
+			}
+			case "LYRICLENS_LOOKUP_WORD": {
+				const apiKey = await getExtensionApiKey();
+				if (!apiKey) throw new Error("Add your Gemini API key in the LyricLens extension popup.");
+				return {
+					ok: true,
+					data: await lookupWordBreakdownInExtension({
+						apiKey,
+						word: String(message.word || ""),
+						line: String(message.line || ""),
+						targetLanguage: String(message.targetLanguage || "English"),
+						trackTitle: message.trackTitle ? String(message.trackTitle) : void 0
 					})
 				};
 			}

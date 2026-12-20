@@ -1,11 +1,15 @@
 import { GoogleGenAI } from '@google/genai';
 import {
   BATCH_ANNOTATION_SCHEMA,
+  LIVE_AUDIO_CHUNK_SCHEMA,
   SINGLE_LINE_ANNOTATION_SCHEMA,
   TITLE_RESOLUTION_SCHEMA,
   TITLE_RESOLUTION_SYSTEM_INSTRUCTION,
+  WORD_BREAKDOWN_SCHEMA,
   buildBatchSystemInstruction,
+  buildLiveAudioChunkSystemInstruction,
   buildSingleLineSystemInstruction,
+  buildWordBreakdownSystemInstruction,
   getModelChain,
   type AnnotationModelSpec,
 } from '../src/shared/geminiSchemas.ts';
@@ -19,14 +23,16 @@ import {
   ensureReliablePronunciation,
   isChineseLyrics,
 } from '../src/shared/localPronunciation.ts';
+import { searchSecondarySyncedProviders } from '../src/shared/lyricsProviders.ts';
 import type {
   BatchAnnotationResponse,
   LrcLine,
   LrclibTrack,
   SingleLineAnnotationResponse,
+  WordBreakdown,
 } from '../src/shared/types.ts';
 
-const LRCLIB_USER_AGENT = 'LyricLens Chrome Extension v1.1 (https://lrclib.net)';
+const LRCLIB_USER_AGENT = 'LyricLens Chrome Extension v1.2 (https://lrclib.net)';
 
 async function runExtensionModelFallback<T>(
   preferredModel: string | undefined,
@@ -68,13 +74,16 @@ export async function searchLrclibManualInExtension(params: {
   query: string;
   duration?: number;
 }): Promise<LrclibTrack[]> {
-  const raw = await searchLrclibQuery(params.query);
-  const ranked = rankLrclibCandidates(raw, {
+  const [lrclibList, secondaryList] = await Promise.all([
+    searchLrclibQuery(params.query),
+    searchSecondarySyncedProviders([params.query], params.duration),
+  ]);
+  const ranked = rankLrclibCandidates([...lrclibList, ...secondaryList], {
     rawTitle: params.query,
     durationSec: params.duration,
     preferNativeScript: false,
   });
-  return ranked.candidates.slice(0, 15);
+  return ranked.candidates.slice(0, 18);
 }
 
 export async function fetchLrclibInExtension(params: {
@@ -90,20 +99,31 @@ export async function fetchLrclibInExtension(params: {
   candidates: LrclibTrack[];
   resolvedMeta?: { originalTitle: string; originalArtist: string; matchedQuery: string } | null;
   noNativeSyncedReason?: string;
+  trace: string[];
 }> {
   const rawTitle = params.rawTitle || params.query || params.trackName || '';
   const descriptionText = params.descriptionText || '';
   const preferNative = isSubtitledForeignUpload(rawTitle, descriptionText);
   const allCandidates: LrclibTrack[] = [];
   const nativeTitles: string[] = [];
+  const nativeArtists: string[] = [];
+  const nativePairs: Array<[string, string]> = [];
+  const secondaryQueries: string[] = [];
+  const trace: string[] = [];
   let resolvedMeta: { originalTitle: string; originalArtist: string; matchedQuery: string } | null =
     null;
 
-  // 1. Extract native CJK/Kana/Hangul queries from YouTube title + DOM description FIRST (zero quota!)
+  // 1. Extract native CJK/Kana/Hangul queries from YouTube/Spotify title + DOM description FIRST (zero quota!)
   const combinedSource = [rawTitle, descriptionText].filter(Boolean).join('\n');
   const extracted = extractNativeQueriesFromText(combinedSource);
+  if (extracted.originalTitle) nativeTitles.push(extracted.originalTitle);
+  if (extracted.originalArtist) nativeArtists.push(extracted.originalArtist);
+  nativePairs.push(...extracted.nativePairs);
+  secondaryQueries.push(...extracted.queries);
   if (extracted.originalTitle) {
-    nativeTitles.push(extracted.originalTitle);
+    trace.push(
+      `Parsed native title: "${extracted.originalTitle}"${extracted.originalArtist ? ` — ${extracted.originalArtist}` : ''}`
+    );
   }
 
   for (const nativeQ of extracted.queries.slice(0, 4)) {
@@ -117,7 +137,6 @@ export async function fetchLrclibInExtension(params: {
           matchedQuery: nativeQ,
         };
       }
-      // Stop querying once we have multiple native synced hits to compare by duration
       const nativeSyncedCount = allCandidates.filter(
         (t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics)
       ).length;
@@ -125,7 +144,7 @@ export async function fetchLrclibInExtension(params: {
     }
   }
 
-  // 2. Try exact /api/get when trackName + artistName exist (especially when not a subtitled upload, or if native search was empty)
+  // 2. Try exact /api/get when trackName + artistName exist (non-subtitled uploads or empty native list)
   if (params.trackName && params.artistName && (!preferNative || allCandidates.length === 0)) {
     const qs = new URLSearchParams({
       track_name: params.trackName,
@@ -145,26 +164,84 @@ export async function fetchLrclibInExtension(params: {
     }
   }
 
-  // 3. Fallback search with the standard cleaned query if we don't have a strong native synced candidate yet
-  const hasNativeSyncedYet = allCandidates.some(
-    (t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics)
-  );
+  const normForTitleMatch = (s: string) =>
+    s
+      .replace(/\s*[\(（\[【].*?[\)）\]】]\s*/g, '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, '');
+  const getExpectedTitles = () =>
+    Array.from(
+      new Set(
+        nativeTitles
+          .map(normForTitleMatch)
+          .filter((s) => s.length >= 2 || (s.length === 1 && hasNativeAsianScript(s)))
+      )
+    );
+  const hasSyncedCloseMatch = () => {
+    const expectedTitleCandidates = getExpectedTitles();
+    return allCandidates.some((t) => {
+      if (!t.syncedLyrics) return false;
+      if (preferNative && !hasNativeAsianScript(t.syncedLyrics)) return false;
+      if (params.duration && t.duration && Math.abs(t.duration - params.duration) > 12) return false;
+      if (expectedTitleCandidates.length > 0) {
+        const candTrack = normForTitleMatch(t.trackName || '');
+        const matchesTitle = expectedTitleCandidates.some(
+          (exp) =>
+            candTrack === exp ||
+            (exp.length >= 2 && candTrack.includes(exp)) ||
+            (exp.length >= 2 &&
+              candTrack.length >= Math.max(2, Math.ceil(exp.length * 0.5)) &&
+              exp.includes(candTrack))
+        );
+        if (!matchesTitle) return false;
+      }
+      return true;
+    });
+  };
+
+  // 3. Fallback search with standard cleaned query if needed
   const baseQuery =
     params.query || [params.artistName, params.trackName].filter(Boolean).join(' ').trim();
-  if (baseQuery && (!preferNative || !hasNativeSyncedYet)) {
+  if (baseQuery && (!preferNative || !hasSyncedCloseMatch())) {
     const found = await searchLrclibQuery(baseQuery);
     allCandidates.push(...found);
+    secondaryQueries.push(baseQuery);
   }
 
-  // 4. Smart Gemini native-title resolution fallback:
-  //    Trigger if zero matches OR if this is a subtitled foreign upload (e.g. Vietsub/Engsub)
-  //    that still has NO native-script synced lyrics yet!
+  // 4. Multi-source synced LRC fallback (Kugou + NetEase Cloud Music over pure HTTPS)
+  if (!hasSyncedCloseMatch() && (nativeTitles.length > 0 || secondaryQueries.length > 0)) {
+    const combinedTitleArtist =
+      nativeTitles[0] && nativeArtists[0] ? `${nativeTitles[0]} ${nativeArtists[0]}` : '';
+    const prioritized = Array.from(
+      new Set(
+        [
+          combinedTitleArtist,
+          ...nativeTitles.filter((t) => t.length >= 2),
+          ...secondaryQueries.filter((q) => q.length <= 42),
+          ...secondaryQueries.filter((q) => q.length > 42),
+        ].filter(Boolean)
+      )
+    );
+    trace.push(`LRCLIB had no exact synced match — querying Kugou + NetEase (${prioritized[0] || ''})`);
+    const secondaryHits = await searchSecondarySyncedProviders(prioritized, params.duration);
+    if (secondaryHits.length > 0) {
+      allCandidates.push(...secondaryHits);
+      trace.push(`Kugou/NetEase returned ${secondaryHits.length} synced track(s)`);
+      if (!resolvedMeta && nativeTitles[0]) {
+        resolvedMeta = {
+          originalTitle: nativeTitles[0],
+          originalArtist: nativeArtists[0] || secondaryHits[0].artistName,
+          matchedQuery: prioritized[0] || nativeTitles[0],
+        };
+      }
+    }
+  }
+
+  // 5. Smart Gemini native-title resolution fallback when still lacking synced native lyrics
   const needsGeminiTitleResolution =
     params.apiKey &&
     rawTitle &&
-    (allCandidates.length === 0 ||
-      (preferNative &&
-        !allCandidates.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))));
+    (allCandidates.length === 0 || (preferNative && !hasSyncedCloseMatch()));
 
   if (needsGeminiTitleResolution) {
     try {
@@ -193,29 +270,31 @@ export async function fetchLrclibInExtension(params: {
           originalArtist: string;
           searchQueries: string[];
         };
-        if (resolved.originalTitle) {
-          nativeTitles.push(resolved.originalTitle);
-        }
+        if (resolved.originalTitle) nativeTitles.push(resolved.originalTitle);
+        if (resolved.originalArtist) nativeArtists.push(resolved.originalArtist);
+        trace.push(`Gemini resolved title: ${resolved.originalTitle} — ${resolved.originalArtist}`);
+        const titlePlusArtist = `${resolved.originalTitle} ${resolved.originalArtist}`.trim();
         const queries = Array.from(
           new Set([
+            titlePlusArtist,
+            resolved.originalTitle.length >= 2 ? resolved.originalTitle : '',
             ...resolved.searchQueries,
-            resolved.originalTitle,
-            `${resolved.originalTitle} ${resolved.originalArtist}`.trim(),
           ])
         ).filter(Boolean);
 
-        for (const candidateQuery of queries.slice(0, 4)) {
-          const found = await searchLrclibQuery(candidateQuery);
-          if (found.length > 0) {
-            allCandidates.push(...found);
-            if (found.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))) {
-              resolvedMeta = {
-                originalTitle: resolved.originalTitle,
-                originalArtist: resolved.originalArtist,
-                matchedQuery: candidateQuery,
-              };
-              break;
-            }
+        for (const candidateQuery of queries.slice(0, 3)) {
+          const [lrcFound, secFound] = await Promise.all([
+            searchLrclibQuery(candidateQuery),
+            searchSecondarySyncedProviders([candidateQuery], params.duration),
+          ]);
+          allCandidates.push(...lrcFound, ...secFound);
+          if (hasSyncedCloseMatch()) {
+            resolvedMeta = {
+              originalTitle: resolved.originalTitle,
+              originalArtist: resolved.originalArtist,
+              matchedQuery: candidateQuery,
+            };
+            break;
           }
         }
       }
@@ -229,22 +308,26 @@ export async function fetchLrclibInExtension(params: {
     descriptionText,
     durationSec: params.duration,
     nativeTitles,
+    nativeArtists,
+    nativePairs,
     preferNativeScript: preferNative,
   });
 
+  if (ranked.match) {
+    trace.push(
+      `Picked [${(ranked.match.provider || 'lrclib').toUpperCase()}] ${ranked.match.trackName} — ${ranked.match.artistName} (${ranked.match.isSynced ? 'synced' : 'plain'})`
+    );
+  }
+
   return {
     match: ranked.match,
-    candidates: ranked.candidates.slice(0, 15),
+    candidates: ranked.candidates.slice(0, 18),
     resolvedMeta,
     noNativeSyncedReason: ranked.noNativeSyncedReason,
+    trace,
   };
 }
 
-/**
- * Mode A batch annotation executed in the extension service worker using the user's
- * chrome.storage.local Gemini API key with deduplication, multi-model auto-failover,
- * and guaranteed Chinese tone-marked Pinyin safeguard.
- */
 export async function annotateBatchInExtension(params: {
   apiKey: string;
   lines: LrcLine[];
@@ -260,7 +343,6 @@ export async function annotateBatchInExtension(params: {
     original: l.original.trim(),
   }));
 
-  // Deduplicate repeated chorus lines for faster structured output
   const uniqueMap = new Map<string, { startTimeMs: number; original: string }>();
   for (const item of safeLines) {
     if (item.original && !uniqueMap.has(item.original)) {
@@ -334,9 +416,6 @@ export async function annotateBatchInExtension(params: {
   };
 }
 
-/**
- * Mode B single-line annotation with previous 2 lines of context and multi-model auto-failover.
- */
 export async function annotateSingleLineInExtension(params: {
   apiKey: string;
   line: string;
@@ -379,5 +458,149 @@ export async function annotateSingleLineInExtension(params: {
     ...parsed,
     pronunciation: ensureReliablePronunciation(params.line, parsed.pronunciation),
     usedModel,
+  };
+}
+
+export async function lookupWordBreakdownInExtension(params: {
+  apiKey: string;
+  word: string;
+  line: string;
+  targetLanguage: string;
+  trackTitle?: string;
+}): Promise<WordBreakdown> {
+  const ai = new GoogleGenAI({ apiKey: params.apiKey });
+  const prompt = [
+    params.trackTitle ? `Song: ${params.trackTitle}` : '',
+    params.line ? `Full Lyric Line: ${params.line}` : '',
+    `Clicked Word/Character: ${params.word}`,
+    `Target Explanation Language: ${params.targetLanguage}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { data: interaction } = await runExtensionModelFallback('auto', (spec) =>
+    ai.interactions.create({
+      model: spec.id,
+      input: prompt,
+      system_instruction: buildWordBreakdownSystemInstruction(params.targetLanguage),
+      generation_config: { thinking_level: spec.thinkingLevel },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: WORD_BREAKDOWN_SCHEMA,
+      },
+      store: false,
+    })
+  );
+
+  const text = interaction.output_text?.trim();
+  if (!text) {
+    throw new Error('Empty word breakdown response from Gemini.');
+  }
+  const parsed = JSON.parse(text) as WordBreakdown;
+  return {
+    ...parsed,
+    reading: ensureReliablePronunciation(params.word, parsed.reading),
+  };
+}
+
+export async function transcribeLiveAudioChunkInExtension(params: {
+  apiKey: string;
+  audioBase64: string;
+  targetLanguage: string;
+  trackTitle?: string;
+  previousLines?: string[];
+  durationSec?: number;
+}): Promise<{
+  detectedLanguage: string;
+  pronunciationSystem: string;
+  lines: Array<{
+    offsetSec: number;
+    original: string;
+    pronunciation: string;
+    translation: string;
+  }>;
+  usedModel: string;
+  latencyMs: number;
+}> {
+  const started = Date.now();
+  const ai = new GoogleGenAI({ apiKey: params.apiKey });
+  const prevContext = (params.previousLines ?? []).slice(-4).filter(Boolean);
+  const dur = Number(params.durationSec || 5.5);
+
+  const textPrompt = [
+    `Audio clip duration: ${dur.toFixed(1)} seconds`,
+    prevContext.length > 0
+      ? `Recently captured lines (do NOT repeat these; continue only if new singing is audible):\n${prevContext.map((l, i) => `${i + 1}. ${l}`).join('\n')}`
+      : 'No prior lines captured yet.',
+    `Target translation language: ${params.targetLanguage}`,
+    'Listen strictly to the attached audio clip. If there is no audible human singing voice (silence or instruments only), return {"detectedLanguage":"None","pronunciationSystem":"None","lines":[]}. Otherwise transcribe every audible sung phrase with offsetSec, native original script, pronunciation, and full translation.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { data: interaction, usedModel } = await runExtensionModelFallback('auto', (spec) =>
+    ai.interactions.create({
+      model: spec.id,
+      input: [
+        { type: 'text', text: textPrompt },
+        {
+          type: 'audio',
+          mime_type: 'audio/wav',
+          data: params.audioBase64,
+        },
+      ],
+      system_instruction: buildLiveAudioChunkSystemInstruction(params.targetLanguage),
+      generation_config: { thinking_level: spec.thinkingLevel },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: LIVE_AUDIO_CHUNK_SCHEMA,
+      },
+      store: false,
+    })
+  );
+
+  const rawText = interaction.output_text?.trim();
+  if (!rawText) {
+    return {
+      detectedLanguage: 'Auto',
+      pronunciationSystem: 'Auto',
+      lines: [],
+      usedModel,
+      latencyMs: Date.now() - started,
+    };
+  }
+
+  const parsed = JSON.parse(rawText) as {
+    detectedLanguage?: string;
+    pronunciationSystem?: string;
+    lines?: Array<{
+      offsetSec?: number;
+      original?: string;
+      pronunciation?: string;
+      translation?: string;
+    }>;
+  };
+
+  const safeLines = (Array.isArray(parsed.lines) ? parsed.lines : [])
+    .map((item) => {
+      const original = String(item.original ?? '').trim();
+      const pronunciation = ensureReliablePronunciation(
+        original,
+        String(item.pronunciation ?? '').trim()
+      );
+      const translation = String(item.translation ?? '').trim();
+      const offsetSec = Math.max(0, Math.min(dur, Number(item.offsetSec ?? 0) || 0));
+      return { offsetSec, original, pronunciation, translation };
+    })
+    .filter((item) => item.original.length >= 2);
+
+  return {
+    detectedLanguage: parsed.detectedLanguage || 'Auto-detect',
+    pronunciationSystem: parsed.pronunciationSystem || 'Auto',
+    lines: safeLines,
+    usedModel,
+    latencyMs: Date.now() - started,
   };
 }

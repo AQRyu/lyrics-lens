@@ -1,163 +1,148 @@
-import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
 import {
-  LIVE_SESSION_ROLLOVER_MS,
-  LIVE_TRANSCRIPTION_MODEL,
-} from '../src/shared/geminiSchemas.ts';
-import type { AnnotatedLine } from '../src/shared/types.ts';
-import { annotateSingleLineInExtension } from './geminiExtensionClient.ts';
+  RollingPcmWindowBuffer,
+  connectWithVocalFilter,
+  isDuplicateLiveLine,
+  type EmittedAudioWindow,
+} from '../src/shared/liveAudioWindow.ts';
+import { formatTimestamp } from '../src/shared/lrcParser.ts';
+import type { AnnotatedLine, LiveDebugLogEntry } from '../src/shared/types.ts';
+import { transcribeLiveAudioChunkInExtension } from './geminiExtensionClient.ts';
 
 let mediaStream: MediaStream | null = null;
 let audioContext: AudioContext | null = null;
 let sourceNode: MediaStreamAudioSourceNode | null = null;
 let workletNode: AudioWorkletNode | null = null;
-let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
-let rolloverTimer: number | null = null;
+let filterNodes: AudioNode[] = [];
+let windowBuffer: RollingPcmWindowBuffer | null = null;
 
 let isActive = false;
+let isProcessingQueue = false;
+let pendingWindows: EmittedAudioWindow[] = [];
 let currentApiKey = '';
 let currentTargetLanguage = 'English';
+let currentTrackTitle = '';
 let currentTabId: number | undefined;
-let startedAtMs = 0;
 let recentFinalLines: string[] = [];
-
-function int16BufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
 
 function relayToTab(payload: Record<string, unknown>): void {
   chrome.runtime.sendMessage({ ...payload, tabId: currentTabId }).catch(() => {});
 }
 
-async function connectGeminiLiveSession(): Promise<void> {
-  if (!isActive || !currentApiKey) return;
+function emitLog(
+  stage: LiveDebugLogEntry['stage'],
+  level: LiveDebugLogEntry['level'],
+  message: string,
+  detail?: string
+): void {
+  const entry: LiveDebugLogEntry = {
+    id: `ext-log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    ts: Date.now(),
+    stage,
+    level,
+    message,
+    detail,
+  };
+  relayToTab({ type: 'LYRICLENS_DEBUG_LOG', entry });
+}
 
-  const liveAi = new GoogleGenAI({
-    apiKey: currentApiKey,
-    apiVersion: 'v1beta',
-  });
+async function drainWindowQueue(): Promise<void> {
+  if (isProcessingQueue || !isActive) return;
+  isProcessingQueue = true;
 
-  liveSession = await liveAi.live.connect({
-    model: LIVE_TRANSCRIPTION_MODEL,
-    config: {
-      responseModalities: [Modality.TEXT],
-      inputAudioTranscription: {
-        languageCodes: [], // Auto-detect singing/spoken language
-      },
-    },
-    callbacks: {
-      onopen: () => {
-        relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'listening' });
-      },
-      onmessage: (message: LiveServerMessage) => {
-        const content = message.serverContent as
-          | {
-              interimInputTranscription?: { text?: string };
-              inputTranscription?: { text?: string };
+  try {
+    while (isActive && pendingWindows.length > 0) {
+      const win = pendingWindows.shift()!;
+      const tsLabel = formatTimestamp(win.windowStartVideoMs);
+      relayToTab({
+        type: 'LYRICLENS_LIVE_INTERIM',
+        text: `Transcribing & translating vocals (${tsLabel})...`,
+      });
+      emitLog(
+        'gemini',
+        'info',
+        `Sending ${win.durationSec}s vocal WAV @ ${tsLabel}`,
+        `RMS ${win.rms.toFixed(4)} · ${Math.round(win.wavBase64.length / 1024)} KB`
+      );
+
+      try {
+        const result = await transcribeLiveAudioChunkInExtension({
+          apiKey: currentApiKey,
+          audioBase64: win.wavBase64,
+          targetLanguage: currentTargetLanguage,
+          trackTitle: currentTrackTitle,
+          previousLines: recentFinalLines.slice(-4),
+          durationSec: win.durationSec,
+        });
+
+        if (!isActive) return;
+
+        if (result.lines.length > 0) {
+          let emittedCount = 0;
+          let dedupedCount = 0;
+          for (const item of result.lines) {
+            if (isDuplicateLiveLine(item.original, recentFinalLines)) {
+              dedupedCount++;
+              continue;
             }
-          | undefined;
+            recentFinalLines.push(item.original);
+            emittedCount++;
 
-        if (content?.interimInputTranscription?.text) {
+            const startTimeMs = Math.max(
+              0,
+              Math.round(win.windowStartVideoMs + item.offsetSec * 1000)
+            );
+            const line: AnnotatedLine = {
+              id: `ext-live-${startTimeMs}-${Math.random().toString(36).slice(2, 6)}`,
+              startTimeMs,
+              original: item.original,
+              pronunciation: item.pronunciation,
+              translation: item.translation,
+              isFinal: true,
+            };
+
+            relayToTab({
+              type: 'LYRICLENS_LIVE_FINAL',
+              line,
+              detectedLanguage: result.detectedLanguage,
+              pronunciationSystem: result.pronunciationSystem,
+            });
+          }
+          emitLog(
+            'gemini',
+            'success',
+            `Captured ${emittedCount} line(s) @ ${tsLabel}${dedupedCount ? ` (${dedupedCount} overlap skipped)` : ''}`,
+            `${result.usedModel} · ${result.latencyMs}ms · ${result.detectedLanguage}`
+          );
+          relayToTab({ type: 'LYRICLENS_LIVE_INTERIM', text: '' });
+        } else {
+          emitLog(
+            'gemini',
+            'info',
+            `Instrumental / no singing vocals @ ${tsLabel}`,
+            `${result.usedModel} · ${result.latencyMs}ms`
+          );
           relayToTab({
             type: 'LYRICLENS_LIVE_INTERIM',
-            text: content.interimInputTranscription.text,
+            text: `Instrumental / waiting for vocals (${tsLabel})...`,
           });
         }
-
-        if (content?.inputTranscription?.text) {
-          const text = content.inputTranscription.text.trim();
-          if (text) {
-            relayToTab({ type: 'LYRICLENS_LIVE_INTERIM', text: '' });
-            void handleFinalizedLine(text);
-          }
-        }
-      },
-      onerror: (err: unknown) => {
+      } catch (err) {
         if (!isActive) return;
-        const msg = err instanceof Error ? err.message : 'Gemini Live transcription error';
-        relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'error', error: msg });
-      },
-      onclose: () => {
-        if (isActive) {
-          void rolloverLiveSession();
+        const msg = err instanceof Error ? err.message : String(err);
+        emitLog('gemini', 'error', `Chunk @ ${tsLabel} failed`, msg);
+        if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+          relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'error', error: msg });
+          stopTabCapture();
+          return;
         }
-      },
-    },
-  });
-
-  // Schedule proactive session rollover before the 10-minute Live API ceiling
-  if (rolloverTimer) window.clearTimeout(rolloverTimer);
-  rolloverTimer = window.setTimeout(() => {
-    if (isActive) {
-      void rolloverLiveSession();
+        relayToTab({
+          type: 'LYRICLENS_LIVE_INTERIM',
+          text: `Listening for next vocal phrase (${tsLabel})...`,
+        });
+      }
     }
-  }, LIVE_SESSION_ROLLOVER_MS);
-}
-
-async function rolloverLiveSession(): Promise<void> {
-  if (!isActive) return;
-  relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'reconnecting' });
-  try {
-    liveSession?.close();
-  } catch {
-    // Ignore close errors
-  }
-  liveSession = null;
-  await new Promise((r) => setTimeout(r, 350));
-  if (isActive) {
-    try {
-      await connectGeminiLiveSession();
-    } catch (err) {
-      relayToTab({
-        type: 'LYRICLENS_LIVE_STATUS',
-        status: 'error',
-        error: err instanceof Error ? err.message : 'Failed to reconnect Live session',
-      });
-    }
-  }
-}
-
-async function handleFinalizedLine(originalText: string): Promise<void> {
-  const previousTwo = recentFinalLines.slice(-2);
-  recentFinalLines.push(originalText);
-
-  const baseLine: AnnotatedLine = {
-    id: `ext-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    startTimeMs: Math.max(0, Date.now() - startedAtMs),
-    original: originalText,
-    pronunciation: '',
-    translation: '',
-    isFinal: true,
-  };
-
-  // Emit raw finalized line immediately for low-latency feedback
-  relayToTab({ type: 'LYRICLENS_LIVE_FINAL', line: baseLine });
-
-  try {
-    const annotated = await annotateSingleLineInExtension({
-      apiKey: currentApiKey,
-      line: originalText,
-      previousLines: previousTwo,
-      targetLanguage: currentTargetLanguage,
-    });
-
-    relayToTab({
-      type: 'LYRICLENS_LIVE_FINAL',
-      line: {
-        ...baseLine,
-        pronunciation: annotated.pronunciation,
-        translation: annotated.translation,
-      },
-      detectedLanguage: annotated.detectedLanguage,
-      pronunciationSystem: annotated.pronunciationSystem,
-    });
-  } catch {
-    // Preserve raw transcribed line if annotation fails transiently
+  } finally {
+    isProcessingQueue = false;
   }
 }
 
@@ -166,19 +151,36 @@ async function startTabCapture(params: {
   apiKey: string;
   targetLanguage: string;
   tabId: number;
+  trackTitle?: string;
+  videoTimeMs?: number;
 }): Promise<void> {
   stopTabCapture();
 
   isActive = true;
   currentApiKey = params.apiKey;
   currentTargetLanguage = params.targetLanguage || 'English';
+  currentTrackTitle = params.trackTitle || '';
   currentTabId = params.tabId;
-  startedAtMs = Date.now();
   recentFinalLines = [];
+  pendingWindows = [];
+
+  const initialMs = typeof params.videoTimeMs === 'number' ? params.videoTimeMs : 0;
+  windowBuffer = new RollingPcmWindowBuffer({
+    stepSec: 4.5,
+    overlapSec: 1.0,
+    minRmsThreshold: 0.004,
+    initialVideoMs: initialMs,
+  });
 
   relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'connecting' });
+  emitLog(
+    'audio',
+    'info',
+    'Starting Chrome MV3 digital Tab Audio capture',
+    `Anchored at ${formatTimestamp(initialMs)} · Target: ${currentTargetLanguage}`
+  );
 
-  // Capture Chrome tab audio stream via MV3 streamId
+  // Strictly capture Chrome tab audio stream via MV3 streamId (never microphone)
   const constraints = {
     audio: {
       mandatory: {
@@ -193,47 +195,58 @@ async function startTabCapture(params: {
   audioContext = new AudioContext();
   sourceNode = audioContext.createMediaStreamSource(mediaStream);
 
-  // CRITICAL: Reconnect captured tab audio to audioContext.destination so the user still hears the music!
+  // CRITICAL: Reconnect raw captured tab audio to speakers untouched
   sourceNode.connect(audioContext.destination);
 
-  // Load 16 kHz mono 16-bit PCM AudioWorklet processor
+  // Load 16 kHz mono 16-bit PCM AudioWorklet on the vocal-focused analysis branch
   const workletUrl = chrome.runtime.getURL('pcm-worklet.js');
   await audioContext.audioWorklet.addModule(workletUrl);
   workletNode = new AudioWorkletNode(audioContext, 'lyriclens-pcm-processor');
 
   workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-    if (!isActive || !liveSession) return;
-    const base64Pcm = int16BufferToBase64(event.data);
-    try {
-      liveSession.sendRealtimeInput({
-        audio: {
-          data: base64Pcm,
-          mimeType: 'audio/pcm;rate=16000',
-        },
-      });
-    } catch {
-      // Socket might be rolling over
+    if (!isActive || !windowBuffer) return;
+    const readyWindow = windowBuffer.pushPcm(event.data);
+    if (readyWindow) {
+      if (pendingWindows.length >= 2) {
+        const dropped = pendingWindows.shift();
+        if (dropped) {
+          emitLog(
+            'audio',
+            'warn',
+            `Dropped backlog window @ ${formatTimestamp(dropped.windowStartVideoMs)} to keep sync`
+          );
+        }
+      }
+      pendingWindows.push(readyWindow);
+      void drainWindowQueue();
     }
   };
 
-  sourceNode.connect(workletNode);
-  await connectGeminiLiveSession();
+  filterNodes = connectWithVocalFilter(audioContext, sourceNode, workletNode);
+  emitLog(
+    'audio',
+    'success',
+    'Tab audio pipeline active (Vocal-EQ 140Hz–7.2kHz -> 5.5s WAV)',
+    `Sample rate ${audioContext.sampleRate} Hz · Song: ${currentTrackTitle || 'Unknown'}`
+  );
+  relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'listening' });
+  relayToTab({ type: 'LYRICLENS_LIVE_INTERIM', text: 'Listening for singing vocals (5.5s rolling window)...' });
 }
 
 function stopTabCapture(): void {
+  const wasActive = isActive;
   isActive = false;
+  pendingWindows = [];
+  windowBuffer = null;
 
-  if (rolloverTimer) {
-    window.clearTimeout(rolloverTimer);
-    rolloverTimer = null;
+  for (const node of filterNodes) {
+    try {
+      node.disconnect();
+    } catch {
+      // Ignore
+    }
   }
-
-  try {
-    liveSession?.close();
-  } catch {
-    // Ignore
-  }
-  liveSession = null;
+  filterNodes = [];
 
   try {
     workletNode?.disconnect();
@@ -256,6 +269,10 @@ function stopTabCapture(): void {
     audioContext = null;
   }
 
+  if (wasActive) {
+    emitLog('audio', 'info', 'Tab audio capture stopped');
+  }
+  relayToTab({ type: 'LYRICLENS_LIVE_INTERIM', text: '' });
   relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'idle' });
 }
 
@@ -265,6 +282,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .then(() => sendResponse({ ok: true }))
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
+        emitLog('audio', 'error', 'Tab audio capture error', msg);
         relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'error', error: msg });
         stopTabCapture();
         sendResponse({ ok: false, error: msg });
@@ -274,6 +292,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.type === 'LYRICLENS_OFFSCREEN_STOP') {
     stopTabCapture();
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (message?.type === 'LYRICLENS_OFFSCREEN_CLOCK') {
+    if (isActive && windowBuffer && typeof message.videoTimeMs === 'number') {
+      windowBuffer.syncClock(message.videoTimeMs, Boolean(message.paused));
+      if (typeof message.trackTitle === 'string' && message.trackTitle) {
+        currentTrackTitle = message.trackTitle;
+      }
+      if (typeof message.targetLanguage === 'string' && message.targetLanguage) {
+        currentTargetLanguage = message.targetLanguage;
+      }
+    }
     sendResponse({ ok: true });
     return false;
   }

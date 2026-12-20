@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "LyricLens",
-  "version": "1.0.0",
-  "description": "Synced floating multilingual lyrics overlay with pronunciation and translation powered by Gemini.",
+  "version": "1.2.0",
+  "description": "Synced floating multilingual lyrics overlay with multi-source LRC, Tap-to-Sync, word lookup, and vocal-EQ live tab capture.",
   "permissions": [
     "activeTab",
     "tabCapture",
@@ -12,6 +12,11 @@
   ],
   "host_permissions": [
     "https://lrclib.net/*",
+    "https://mobilecdn.kugou.com/*",
+    "https://mobiles.kugou.com/*",
+    "https://krcs.kugou.com/*",
+    "https://lyrics.kugou.com/*",
+    "https://music.163.com/*",
     "https://generativelanguage.googleapis.com/*",
     "wss://generativelanguage.googleapis.com/*"
   ],
@@ -28,6 +33,8 @@
       "matches": [
         "https://www.youtube.com/*",
         "https://music.youtube.com/*",
+        "https://open.spotify.com/*",
+        "https://soundcloud.com/*",
         "https://vimeo.com/*",
         "https://www.bilibili.com/*"
       ],

@@ -91,12 +91,33 @@ export function findActiveLineIndex(
  * Example: "Jay Chou - 告白氣球 (Love Confession) [Official MV] 4K" -> { artist: "Jay Chou", title: "告白氣球" }
  */
 export function cleanVideoTitle(rawTitle: string): { artist: string; title: string; query: string } {
-  const cleaned = rawTitle
-    .replace(/\s*[\[\(【（][^\]\)】）]*(official|mv|music\s*video|lyric|lyrics|audio|hd|4k|live|ver\.?|version|sub|eng|cc|feat\.?|ft\.?)[^\]\)】）]*[\]\)】）]/gi, '')
+  const withoutTrailing = rawTitle
     .replace(/\s*-\s*YouTube$/i, '')
-    .replace(/\s*\|\s*.*$/, '')
-    .replace(/\s{2,}/g, ' ')
+    .replace(
+      /\s*[\[\(【（][^\]\)】）]*(official|mv|music\s*video|lyric|lyrics|audio|hd|4k|live|ver\.?|version|sub|eng|cc|feat\.?|ft\.?|ost)[^\]\)】）]*[\]\)】）]/gi,
+      ''
+    )
     .trim();
+
+  const pipeSegments = withoutTrailing
+    .split(/\s*(?:\|\||\|+|｜)\s*/)
+    .map((s) => s.trim())
+    .filter(
+      (s) =>
+        s.length > 0 &&
+        !/^(vietsub|engsub|pinyin|romaji|sub\s*viet|vietsub\s*\+\s*pinyin|lyrics?|official|mv|ost|full|hd|4k|tiktok|douyin)$/i.test(
+          s
+        )
+    );
+
+  // Prefer a segment containing native CJK/Kana/Hangul or an "Artist - Title" separator
+  const chosenSegment =
+    pipeSegments.find((s) => /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(s)) ||
+    pipeSegments.find((s) => /\s[-–—]\s/.test(s)) ||
+    pipeSegments[0] ||
+    withoutTrailing;
+
+  const cleaned = chosenSegment.replace(/\s{2,}/g, ' ').trim();
 
   const separators = [' - ', ' – ', ' — ', ' : ', ' 「', ' 《'];
   for (const sep of separators) {
