@@ -16,7 +16,10 @@ import {
   formatTimestamp,
   type ExportFormat,
 } from './lrcParser.ts';
-import { generateLocalPinyinLine } from './localPronunciation.ts';
+import {
+  formatPronunciationForStyle,
+  generateLocalPinyinLine,
+} from './localPronunciation.ts';
 
 export interface OverlayState {
   mode: PipelineMode;
@@ -813,6 +816,78 @@ const SHADOW_STYLES = `
   min-width: 34px;
 }
 
+.ll-style-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ll-seg-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  gap: 2px;
+}
+
+.ll-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #94A0B8;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.ll-seg-btn:hover {
+  color: #E2E8F0;
+}
+
+.ll-seg-btn[data-active="true"] {
+  background: rgba(245, 158, 11, 0.22);
+  color: #FBBF24;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.42) inset;
+}
+
+/* Optional Karaoke Sing-Along Mode (keeps Native Script biggest on top) */
+.ll-karaoke-mode .ll-pronunciation {
+  letter-spacing: 0.03em;
+  word-spacing: 0.14em;
+  font-weight: 500;
+}
+
+.ll-karaoke-mode .ll-line.ll-active .ll-pronunciation,
+.ll-karaoke-mode .ll-collapsed-preview .ll-pronunciation {
+  font-weight: 600;
+  color: #FDE68A;
+  background-image: linear-gradient(
+    90deg,
+    #FBBF24 0%,
+    #FDE68A var(--ll-karaoke-pct, 100%),
+    rgba(226, 232, 240, 0.56) var(--ll-karaoke-pct, 100%),
+    rgba(226, 232, 240, 0.56) 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ll-karaoke-mode .ll-line.ll-active .ll-pronunciation,
+  .ll-karaoke-mode .ll-collapsed-preview .ll-pronunciation {
+    background-image: none;
+    -webkit-text-fill-color: #FDE68A;
+    color: #FDE68A;
+  }
+}
+
 .ll-tap-banner {
   display: flex;
   align-items: center;
@@ -997,6 +1072,8 @@ export class ShadowLyricsOverlay {
   private fontScaleValEl: HTMLSpanElement;
   private opacityInputEl: HTMLInputElement;
   private opacityValEl: HTMLSpanElement;
+  private styleStandardBtn: HTMLButtonElement;
+  private styleKaraokeBtn: HTMLButtonElement;
   private tapBannerEl: HTMLDivElement;
   private tapBannerTextEl: HTMLSpanElement;
   private wordPopoverEl: HTMLDivElement;
@@ -1394,7 +1471,43 @@ export class ShadowLyricsOverlay {
     });
     opGroup.append(opLbl, this.opacityInputEl, this.opacityValEl);
 
-    this.displayPanelEl.append(fontGroup, opGroup);
+    const styleGroup = document.createElement('div');
+    styleGroup.className = 'll-style-group';
+    const styleLbl = document.createElement('span');
+    styleLbl.textContent = 'Style';
+    const segGroup = document.createElement('div');
+    segGroup.className = 'll-seg-group';
+    segGroup.setAttribute('role', 'group');
+    segGroup.setAttribute('aria-label', 'Pronunciation style');
+
+    this.styleStandardBtn = document.createElement('button');
+    this.styleStandardBtn.type = 'button';
+    this.styleStandardBtn.className = 'll-seg-btn';
+    this.styleStandardBtn.textContent = 'Standard';
+    this.styleStandardBtn.title =
+      'Standard singable romanization (tone-marked Pinyin, Jyutping, Hepburn Romaji, Revised Korean)';
+    this.styleStandardBtn.dataset.active = 'true';
+    this.styleStandardBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onUpdatePrefs({ pronunciationStyle: 'standard' });
+    });
+
+    this.styleKaraokeBtn = document.createElement('button');
+    this.styleKaraokeBtn.type = 'button';
+    this.styleKaraokeBtn.className = 'll-seg-btn';
+    this.styleKaraokeBtn.textContent = 'Karaoke';
+    this.styleKaraokeBtn.title =
+      'Karaoke Sing-Along mode: syllable-paced Latin pronunciation with live line sweep';
+    this.styleKaraokeBtn.dataset.active = 'false';
+    this.styleKaraokeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onUpdatePrefs({ pronunciationStyle: 'karaoke' });
+    });
+
+    segGroup.append(this.styleStandardBtn, this.styleKaraokeBtn);
+    styleGroup.append(styleLbl, segGroup);
+
+    this.displayPanelEl.append(fontGroup, opGroup, styleGroup);
 
     // Spacebar Tap-to-Sync Recorder Banner
     this.tapBannerEl = document.createElement('div');
@@ -2092,6 +2205,12 @@ export class ShadowLyricsOverlay {
     this.barModeBtn.textContent = isSubtitleBar ? 'Card' : 'Bar';
     this.barModeBtn.dataset.active = String(isSubtitleBar);
 
+    const pronStyle = prefs.pronunciationStyle ?? 'standard';
+    const isKaraoke = pronStyle === 'karaoke';
+    this.containerEl.classList.toggle('ll-karaoke-mode', isKaraoke);
+    this.styleStandardBtn.dataset.active = String(!isKaraoke);
+    this.styleKaraokeBtn.dataset.active = String(isKaraoke);
+
     // Position via compositor-only translate3d (in Card mode)
     if (!this.isDragging && !isSubtitleBar) {
       this.containerEl.style.transform = `translate3d(${prefs.position.x}px, ${prefs.position.y}px, 0)`;
@@ -2191,6 +2310,7 @@ export class ShadowLyricsOverlay {
     // Collapsed / Subtitle Bar view render
     if (compactView) {
       this.renderCollapsedPreview(lines, activeIndex, interimText);
+      this.updateKaraokeProgress(lines, activeIndex, currentTimeMs, prefs.offsetMs, isKaraoke, true);
       return;
     }
 
@@ -2404,6 +2524,7 @@ export class ShadowLyricsOverlay {
       prefs.showOriginal,
       prefs.showPronunciation,
       prefs.showTranslation,
+      pronStyle,
       interimText,
       lines.map((l) => `${l.id}:${l.startTimeMs}:${l.pronunciation.length}:${l.translation.length}`).join('|'),
     ].join('::');
@@ -2423,6 +2544,60 @@ export class ShadowLyricsOverlay {
       this.updateActiveClasses(activeIndex);
       this.lastActiveIndex = activeIndex;
       this.scrollToActiveLine(activeIndex, Boolean(interimText));
+    }
+
+    this.updateKaraokeProgress(lines, activeIndex, currentTimeMs, prefs.offsetMs, isKaraoke, false);
+  }
+
+  private getPronunciationLanguageHint(): string {
+    const t = this.state.track;
+    return [t?.detectedLanguage ?? '', t?.pronunciationSystem ?? ''].filter(Boolean).join(' ');
+  }
+
+  private formatPronunciation(raw: string): string {
+    return formatPronunciationForStyle(
+      raw,
+      this.state.prefs.pronunciationStyle ?? 'standard',
+      this.getPronunciationLanguageHint()
+    );
+  }
+
+  private computeKaraokePct(
+    lines: AnnotatedLine[],
+    activeIndex: number,
+    currentTimeMs: number,
+    offsetMs: number
+  ): number {
+    if (activeIndex < 0 || !lines[activeIndex]) return 100;
+    const effectiveMs = currentTimeMs + offsetMs;
+    const start = lines[activeIndex].startTimeMs;
+    const nextStart = lines[activeIndex + 1]?.startTimeMs;
+    const duration =
+      typeof nextStart === 'number' && nextStart > start
+        ? Math.min(14000, Math.max(900, nextStart - start))
+        : 4500;
+    const ratio = (effectiveMs - start) / duration;
+    return Math.max(0, Math.min(100, Math.round(ratio * 100)));
+  }
+
+  private updateKaraokeProgress(
+    lines: AnnotatedLine[],
+    activeIndex: number,
+    currentTimeMs: number,
+    offsetMs: number,
+    isKaraoke: boolean,
+    compactView: boolean
+  ): void {
+    const pct = isKaraoke
+      ? this.computeKaraokePct(lines, activeIndex, currentTimeMs, offsetMs)
+      : 100;
+    if (compactView) {
+      this.collapsedEl.style.setProperty('--ll-karaoke-pct', `${pct}%`);
+      return;
+    }
+    const activeRow = this.bodyEl.querySelector<HTMLDivElement>('.ll-line.ll-active');
+    if (activeRow) {
+      activeRow.style.setProperty('--ll-karaoke-pct', `${pct}%`);
     }
   }
 
@@ -2463,10 +2638,13 @@ export class ShadowLyricsOverlay {
       this.collapsedEl.appendChild(orig);
     }
     if (prefs.showPronunciation && line.pronunciation) {
-      const pron = document.createElement('div');
-      pron.className = 'll-pronunciation';
-      pron.textContent = line.pronunciation;
-      this.collapsedEl.appendChild(pron);
+      const formattedPron = this.formatPronunciation(line.pronunciation);
+      if (formattedPron) {
+        const pron = document.createElement('div');
+        pron.className = 'll-pronunciation';
+        pron.textContent = formattedPron;
+        this.collapsedEl.appendChild(pron);
+      }
     }
     if (prefs.showTranslation && line.translation) {
       const trans = document.createElement('div');
@@ -2637,10 +2815,13 @@ export class ShadowLyricsOverlay {
       row.appendChild(head);
 
       if (prefs.showPronunciation && line.pronunciation) {
-        const pron = document.createElement('div');
-        pron.className = 'll-pronunciation';
-        pron.textContent = line.pronunciation;
-        row.appendChild(pron);
+        const formattedPron = this.formatPronunciation(line.pronunciation);
+        if (formattedPron) {
+          const pron = document.createElement('div');
+          pron.className = 'll-pronunciation';
+          pron.textContent = formattedPron;
+          row.appendChild(pron);
+        }
       }
 
       if (prefs.showTranslation && line.translation) {

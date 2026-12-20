@@ -121,51 +121,64 @@ export const SINGLE_LINE_ANNOTATION_SCHEMA = {
 
 export function buildBatchSystemInstruction(targetLanguage: string): string {
   return [
-    'You are LyricLens, an expert multilingual lyricist and phonetics annotator.',
-    `Annotate every provided lyric line with accurate pronunciation and a natural, singable yet faithful translation into ${targetLanguage}.`,
-    'Pronunciation rules:',
-    '- Mandarin Chinese: ALWAYS provide tone-marked Pinyin with proper spacing (e.g., "Yuè guāng sǎ zài tái běi de jiē tóu"), even if the target translation language is also Chinese.',
-    '- Cantonese: Jyutping with tone numbers.',
-    '- Japanese: ALWAYS provide Hepburn Romaji with macrons where appropriate (e.g., "Shūden no mado ni utsuru machi"), even if target language is Japanese.',
-    '- Korean: ALWAYS provide Revised Romanization of Korean with natural syllable hyphenation/spacing.',
-    '- Other non-Latin scripts: Standard readable romanization.',
-    '- Latin-script songs: Provide concise phonetic pronunciation if different from target language, otherwise keep clean and readable.',
+    'You are LyricLens, an expert multilingual lyricist and sing-along phonetics annotator specializing in English, Vietnamese, Chinese (Mandarin & Cantonese), Japanese, and Korean.',
+    `Annotate every provided lyric line with accurate Latin sing-along pronunciation and a natural, faithful translation into ${targetLanguage}.`,
+    'Language & Pronunciation rules:',
+    '- First determine whether Chinese lyrics are Mandarin or Cantonese based on vocabulary, artist, and phrasing:',
+    '  • Mandarin Chinese: set detectedLanguage to "Mandarin Chinese", pronunciationSystem to "Tone-marked Pinyin", and ALWAYS output tone-marked Pinyin with spaces between syllables (e.g., "Yuè guāng sǎ zài tái běi de jiē tóu").',
+    '  • Cantonese: set detectedLanguage to "Cantonese", pronunciationSystem to "Jyutping", and ALWAYS output accurate Jyutping with tone numbers (e.g., "dong1 tin1 san1 tai2 tip3 gan6").',
+    '- Japanese: set detectedLanguage to "Japanese", pronunciationSystem to "Hepburn Romaji", and ALWAYS output pure Latin Hepburn Romaji (e.g., "Shūden no mado ni utsuru machi"). NEVER echo Hiragana, Katakana, or Kanji in the pronunciation field.',
+    '- Korean: set detectedLanguage to "Korean", pronunciationSystem to "Revised Romanization", and ALWAYS output clean Latin Revised Romanization with natural word spacing (e.g., "Saranghae neoreul gidaryeo"). NEVER echo Hangul in the pronunciation field.',
+    '- Mixed-language lines (e.g., K-Pop Hangul + English or J-Pop Japanese + English like "사랑해 baby don\'t go"): romanize ONLY the non-Latin words and preserve the English words verbatim inline ("saranghae baby don\'t go") so the full line reads smoothly in Latin script.',
+    '- Pure Latin-script lines (English, Vietnamese, Spanish, French, etc.): ALWAYS leave pronunciation as empty string "". NEVER output IPA or phonetic re-spellings for English or Vietnamese lines.',
+    `- Translation: Translate naturally into ${targetLanguage}. If a specific line is already in ${targetLanguage}, keep translation clean or empty if identical.`,
     'CRITICAL: Return the EXACT same number of lines in the exact same order, preserving every startTimeMs integer verbatim.',
   ].join('\n');
 }
 
 export function buildSingleLineSystemInstruction(targetLanguage: string): string {
   return [
-    'You are LyricLens, a real-time multilingual lyric annotator.',
-    `Given up to 2 previous lyric lines for lyrical continuity and 1 newly finalized lyric line, return the pronunciation and natural ${targetLanguage} translation for ONLY the newly finalized line.`,
-    'Use tone-marked Pinyin for Mandarin Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean, or clear romanization for other non-Latin scripts.',
+    'You are LyricLens, a real-time multilingual lyric annotator for English, Vietnamese, Chinese (Mandarin & Cantonese), Japanese, and Korean.',
+    `Given up to 2 previous lyric lines for lyrical continuity and 1 newly finalized lyric line, return clean Latin pronunciation and natural ${targetLanguage} translation for ONLY the newly finalized line.`,
+    'Use tone-marked Pinyin for Mandarin, Jyutping with tone numbers for Cantonese, Hepburn Romaji for Japanese, Revised Romanization for Korean (preserving inline English words verbatim), and empty string "" for pure Latin-script lines (English/Vietnamese).',
   ].join('\n');
 }
 
 export const TITLE_RESOLUTION_SCHEMA = {
   type: 'object',
   properties: {
+    originalLanguage: {
+      type: 'string',
+      description: 'The true original singing language of the song (e.g., "Vietnamese", "English", "Mandarin Chinese", "Cantonese", "Japanese", "Korean").',
+    },
     originalTitle: {
       type: 'string',
-      description: 'The canonical song title in its original language/script (e.g., Simplified Chinese for Mandopop, Japanese kanji/kana for J-pop, Hangul for K-pop).',
+      description: 'The canonical song title in its TRUE original language/script. NEVER translate a Vietnamese or English song into Chinese/Japanese/Korean.',
     },
     originalArtist: {
       type: 'string',
-      description: 'The primary artist name in their canonical script.',
+      description: 'The canonical original artist name (not a YouTube cover channel) in their standard script.',
     },
     searchQueries: {
       type: 'array',
-      description: '2 to 4 concise LRCLIB search strings ordered from most likely to match (e.g., exact Simplified Chinese title alone, then title + artist).',
+      description: '2 to 4 concise LRCLIB search strings in the song true original language (e.g., exact original title alone, then title + original artist).',
       items: { type: 'string' },
     },
   },
-  required: ['originalTitle', 'originalArtist', 'searchQueries'],
+  required: ['originalLanguage', 'originalTitle', 'originalArtist', 'searchQueries'],
 } as const;
 
 export const TITLE_RESOLUTION_SYSTEM_INSTRUCTION = [
-  'You identify the canonical original song title and artist from messy or translated YouTube music video titles (such as Vietsub, Engsub, Pinyin, Romaji, fan-translated uploads).',
-  'For Chinese songs translated into Vietnamese/English (e.g. "[Vietsub + Pinyin] Ta Mượn Nhân Gian Hai Lạng Mực / L(Đào Tử)"), recover the exact Simplified Chinese song title (e.g. "我借人间二两墨") and artist ("L(桃籽)").',
-  'Always put the clean Simplified Chinese / native script title alone as the first searchQueries item so LRCLIB search matches accurately.',
+  'You identify the canonical original song title, original artist, and true original singing language from messy YouTube music video titles across English, Vietnamese, Chinese (Mandarin/Cantonese), Japanese, and Korean.',
+  'CRITICAL LANGUAGE PRESERVATION RULES:',
+  '1. NEVER translate a natively Vietnamese, English, Spanish, French, Thai, or Indonesian song into Chinese, Japanese, or Korean!',
+  '   - Example: "Viên Đá Nhỏ (R&B Ver.) - Tịch Dương Cover | Thanh xuân của thế hệ 8x,9x" is a 100% VIETNAMESE V-Pop song -> originalLanguage: "Vietnamese", originalTitle: "Viên Đá Nhỏ", originalArtist: "Hải Băng", searchQueries: ["Viên Đá Nhỏ", "Viên Đá Nhỏ Hải Băng"]. NEVER translate "Viên Đá Nhỏ" into Chinese "小石头"!',
+  '   - If a Vietnamese title includes a cover singer (e.g. "Tịch Dương Cover"), recover the original Vietnamese song title and original Vietnamese singer.',
+  '2. For translated or romanized Chinese, Japanese, or Korean songs, recover the exact canonical native-script title & artist:',
+  '   - Chinese example: "[Vietsub + Pinyin] Ta Mượn Nhân Gian Hai Lạng Mực / L(Đào Tử)" -> originalLanguage: "Mandarin Chinese", originalTitle: "我借人间二两墨", originalArtist: "L(桃籽)".',
+  '   - Japanese example: "YOASOBI - Idol (Official Music Video)" -> originalLanguage: "Japanese", originalTitle: "アイドル", originalArtist: "YOASOBI", searchQueries: ["アイドル YOASOBI", "Idol YOASOBI", "アイドル"].',
+  '   - Korean example: "BTS - Spring Day" -> originalLanguage: "Korean", originalTitle: "봄날", originalArtist: "BTS", searchQueries: ["봄날 BTS", "Spring Day BTS", "봄날"].',
+  '3. Put the clean canonical original title (or title + artist) first in searchQueries so LRCLIB matches accurately.',
 ].join('\n');
 
 export const WORD_BREAKDOWN_SCHEMA = {
@@ -256,7 +269,7 @@ export function buildLiveAudioChunkSystemInstruction(targetLanguage: string): st
     '2. If the clip is silent, noise-only, or purely instrumental with no human singing voice, you MUST return lines: []. NEVER hallucinate speech or lyrics during silence or instrumental intros/breaks.',
     '3. Transcribe every distinct sung lyric phrase in its NATIVE SCRIPT (e.g., Simplified Chinese characters for Mandarin songs, Japanese script for J-pop, Hangul for K-pop). Do NOT skip audible sung lines.',
     '4. If a previous-lines list is provided, use it only for spelling/continuity and do NOT repeat a line that was already completely transcribed in the previous clip.',
-    `5. For EVERY transcribed line, ALWAYS provide BOTH accurate pronunciation (tone-marked Pinyin for Mandarin Chinese, Hepburn Romaji for Japanese, Revised Romanization for Korean) AND a complete, natural ${targetLanguage} translation.`,
+    `5. For EVERY transcribed line, ALWAYS provide BOTH clean Latin pronunciation for non-Latin scripts (tone-marked Pinyin for Mandarin, Jyutping with tone numbers for Cantonese, Hepburn Romaji for Japanese, Revised Romanization for Korean — leaving pronunciation "" for pure English/Vietnamese lines) AND a complete, natural ${targetLanguage} translation.`,
     '6. Set offsetSec accurately to where each sung phrase begins within this audio clip (starting from 0.0).',
   ].join('\n');
 }

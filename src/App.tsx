@@ -23,9 +23,10 @@ import {
 } from './shared/lrcParser.ts';
 import {
   buildInstantPronunciationMap,
+  detectLyricsLanguageProfile,
   ensureReliablePronunciation,
   isCantoneseLanguageHint,
-  isChineseLyrics,
+  isSameLanguageTrack,
 } from './shared/localPronunciation.ts';
 import { isStaleNonNativeCachedTrack } from './shared/lrcMatcher.ts';
 import {
@@ -295,10 +296,67 @@ export default function App() {
         }
       }
 
-      // Immediately show raw timestamped lyrics + instant local tone-marked Pinyin for Chinese tracks
+      // Zero-API same-language fast path (e.g., Vietnamese song when targetLanguage is Vietnamese, or English -> English)
+      const sameLangCheck = isSameLanguageTrack(params.lines, params.targetLanguage, {
+        title: params.title,
+        artist: params.artist,
+      });
+      if (sameLangCheck.isSame) {
+        const directTrack: AnnotatedTrack = {
+          cacheKey: buildCacheKey(params.videoId, params.targetLanguage),
+          videoId: params.videoId,
+          title: params.title,
+          artist: params.artist,
+          source: 'lrc',
+          detectedLanguage: sameLangCheck.languageLabel,
+          pronunciationSystem: 'None',
+          targetLanguage: params.targetLanguage,
+          offsetMs: prefs.offsetMs,
+          displayLayers: getSongDisplayLayers(params.videoId) ?? {
+            showOriginal: prefs.showOriginal,
+            showPronunciation: prefs.showPronunciation,
+            showTranslation: prefs.showTranslation,
+          },
+          lrclibId: params.lrclibId,
+          provider: params.provider || 'lrclib',
+          durationSec: params.durationSec,
+          isTimingEstimated: params.isTimingEstimated,
+          cachedAt: Date.now(),
+          lines: params.lines.map((line, idx) => ({
+            id: `${params.videoId}-direct-${idx}-${line.startTimeMs}`,
+            startTimeMs: line.startTimeMs,
+            original: line.original,
+            pronunciation: '',
+            translation: '',
+            isFinal: true,
+          })),
+        };
+        saveCachedTrack(directTrack);
+        setActiveTrack(directTrack);
+        setCachedTracks(listCachedTracks());
+        setWasFromCache(false);
+        setIsAnnotating(false);
+        setLoadingLabel('');
+        pushDebugLog({
+          id: `direct-lang-${Date.now()}`,
+          ts: Date.now(),
+          stage: 'lrc',
+          level: 'success',
+          message: `Same-language ${sameLangCheck.languageLabel} track — loaded directly (0 AI calls)`,
+        });
+        return;
+      }
+
+      // Immediately show raw timestamped lyrics + instant local pronunciation (<1ms for Mandarin/Korean/Japanese Kana)
       const uniqueCount = new Set(params.lines.map((l) => l.original.trim()).filter(Boolean)).size;
-      const instantPron = buildInstantPronunciationMap(params.lines);
-      const chineseTrack = isChineseLyrics(params.lines);
+      const instantPron = buildInstantPronunciationMap(params.lines, {
+        title: params.title,
+        artist: params.artist,
+      });
+      const langProfile = detectLyricsLanguageProfile(params.lines, {
+        title: params.title,
+        artist: params.artist,
+      });
       setActiveTrack({
         cacheKey: buildCacheKey(params.videoId, params.targetLanguage),
         videoId: params.videoId,
@@ -350,11 +408,15 @@ export default function App() {
 
         if (mySeq !== annotationSeqRef.current) return;
 
-        const isCantonese = isCantoneseLanguageHint(
-          response.detectedLanguage,
-          response.pronunciationSystem
-        );
-        const isMandarin = !isCantonese && chineseTrack;
+        const isCantonese =
+          langProfile === 'zh-cantonese' ||
+          isCantoneseLanguageHint(
+            response.detectedLanguage,
+            response.pronunciationSystem,
+            params.title,
+            params.artist
+          );
+        const isMandarin = !isCantonese && langProfile === 'zh-mandarin';
 
         const annotatedTrack: AnnotatedTrack = {
           cacheKey: buildCacheKey(params.videoId, params.targetLanguage),
@@ -392,6 +454,8 @@ export default function App() {
               {
                 detectedLanguage: response.detectedLanguage,
                 pronunciationSystem: response.pronunciationSystem,
+                title: params.title,
+                artist: params.artist,
               }
             ),
             translation: line.translation,

@@ -18,7 +18,7 @@ const CJK_BOILERPLATE_REGEX =
   /(動態歌詞|动态歌词|歌詞版|歌词版|純享版|纯享版|完整版|高清|無損|无损|現場版|现场版|官方|高音質|高音质|抖音|快手|熱歌|热歌|鈴聲|铃声|伴奏|翻唱|試聽|试听|音樂|音乐|合唱版|合聲版|合声版|純音樂|纯音乐|鋼琴版|钢琴版|lyrics?|mv|hd|4k|tiktok|douyin|vietsub|engsub|pinyin|karaoke|official)/i;
 
 const CUSTOM_ARRANGEMENT_TITLE_REGEX =
-  /(#?ai\s*cover\b|thanh\s*âm\s*huyễn\s*hóa\s*từ\s*ai|\bmashup\b|\bmedley\b|\bliên\s*khúc\b|串烧|串燒|\bhợp\s*xướng\b|合唱版|\bsped\s*up\b|\bslowed\b|\bnightcore\b|\bdj\s*remix\b|\b8d\s*audio\b|\bremix\b|\bcover\s*by\b)/i;
+  /(#?ai\s*cover\b|thanh\s*âm\s*huyễn\s*hóa\s*từ\s*ai|\bmashup\b|\bmedley\b|\bliên\s*khúc\b|串烧|串燒|\bhợp\s*xướng\b|合唱版|\bsped\s*up\b|\bslowed\b|\bnightcore\b|\bdj\s*remix\b|\b8d\s*audio\b|\bremix\b|\bcover\s*by\b|(?:r\s*&\s*b|rnb|lofi|lo-fi|acoustic|piano|guitar|jazz|rock|ballad|orchestral|symphonic)\s*ver(?:sion|\.)?\b|bản\s*đắm\s*chìm)/i;
 
 const MULTI_ORIGINAL_SONG_DESC_REGEX =
   /(?:nguyên\s*khúc|original\s*songs?|bài\s*hát\s*gốc|原曲)\s*[:：][^\n]*\+[^\n]*/i;
@@ -272,6 +272,7 @@ function countMeaningfulLines(rawLyrics: string): number {
 
 export interface RankContext {
   rawTitle?: string;
+  expectedTitle?: string;
   descriptionText?: string;
   durationSec?: number;
   nativeTitles?: string[];
@@ -335,9 +336,13 @@ export function rankLrclibCandidates(
 
   const videoWantsRemix = REMIX_VARIANT_REGEX.test(context.rawTitle || '');
   const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-  const normalizedNativeTitles = (context.nativeTitles ?? [])
-    .map((t) => norm(stripMetadataLabelPrefix(t)))
-    .filter((t) => t.length >= 2 || (t.length === 1 && hasNativeAsianScript(t)));
+  const normalizedNativeTitles = Array.from(
+    new Set(
+      [...(context.nativeTitles ?? []), ...(context.expectedTitle ? [context.expectedTitle] : [])]
+        .map((t) => norm(stripMetadataLabelPrefix(t)))
+        .filter((t) => t.length >= 2 || (t.length === 1 && hasNativeAsianScript(t)))
+    )
+  );
   const normalizedNativeArtists = (context.nativeArtists ?? [])
     .map((a) => norm(stripMetadataLabelPrefix(a)))
     .filter((a) => a.length >= 2);
@@ -360,6 +365,7 @@ export function rankLrclibCandidates(
     const isSynced = Boolean(c.syncedLyrics && c.syncedLyrics.trim().length > 0);
     const body = c.syncedLyrics || c.plainLyrics || '';
     const nativeChars = countNativeScriptChars(body);
+    const bodyLetters = (body.replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/g, '').match(/\p{L}/gu) ?? []).length;
     const kanaCount = (body.match(/[\u3040-\u30FF]/g) ?? []).length;
     const hangulCount = (body.match(/[\uAC00-\uD7AF]/g) ?? []).length;
     const hanziCount = (body.match(/[\u4E00-\u9FFF]/g) ?? []).length;
@@ -368,6 +374,14 @@ export function rankLrclibCandidates(
       (expectedScript === 'zh' && (kanaCount >= 6 || hangulCount >= 6)) ||
       (expectedScript === 'ko' && hangulCount < 4 && (kanaCount >= 6 || hanziCount >= 12)) ||
       (expectedScript === 'ja' && hangulCount >= 6);
+
+    // Reverse script guard: when the video is NOT a subtitled/Asian-script upload (e.g. Vietnamese or English),
+    // reject tracks whose lyrics/title are overwhelmingly Chinese/Japanese/Korean script.
+    const unexpectedAsianLyrics =
+      !preferNative &&
+      !expectedScript &&
+      (nativeChars >= 12 && nativeChars / Math.max(1, bodyLetters) > 0.25 ||
+        (hasNativeAsianScript(c.trackName || '') && nativeChars >= 6));
 
     const hasNative =
       !wrongAsianScript &&
@@ -389,6 +403,8 @@ export function rankLrclibCandidates(
       } else {
         score -= 180;
       }
+    } else if (unexpectedAsianLyrics) {
+      score -= 240;
     } else if (wrongAsianScript) {
       score -= 150;
     }
@@ -521,15 +537,49 @@ export function rankLrclibCandidates(
     };
   }
 
+  // Reverse script guard for non-Asian songs (e.g., Vietnamese, English, European):
+  // Never auto-pick an overwhelmingly Chinese/Japanese/Korean track when the video itself has no Asian script cues.
+  const validNonAsianCandidates = !expectedScript
+    ? scored.filter((c) => {
+        const body = c.syncedLyrics || c.plainLyrics || '';
+        const nativeChars = countNativeScriptChars(body);
+        const bodyLetters = (
+          body.replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/g, '').match(/\p{L}/gu) ?? []
+        ).length;
+        const isAsianTrack =
+          (nativeChars >= 12 && nativeChars / Math.max(1, bodyLetters) > 0.25) ||
+          (hasNativeAsianScript(c.trackName || '') && nativeChars >= 6);
+        return !isAsianTrack;
+      })
+    : scored;
+
+  const bestCandidate = validNonAsianCandidates[0] ?? null;
+
+  // Reject wildly out-of-sync cover matches (> 25s duration mismatch on an explicit cover upload)
+  const isCoverVideo = /\bcover\b/i.test(context.rawTitle || '');
+  if (
+    bestCandidate &&
+    isCoverVideo &&
+    typeof bestCandidate.durationDeltaSec === 'number' &&
+    bestCandidate.durationDeltaSec > 25
+  ) {
+    return {
+      match: null,
+      candidates: scored,
+      noNativeSyncedReason: `Database lyrics duration differs by ${bestCandidate.durationDeltaSec}s from this cover — using AI transcription for accurate sync.`,
+    };
+  }
+
   return {
-    match: scored[0] ?? null,
+    match: bestCandidate,
     candidates: scored,
   };
 }
 
 /**
- * Checks whether a previously saved track in browser storage is a stale translated fan-sub match
- * on a subtitled foreign upload (e.g., Vietnamese text saved for a "[Vietsub + Pinyin]" Chinese song).
+ * Checks whether a previously saved track in browser storage is a stale wrong-language match:
+ * 1) Non-Asian lyrics saved on a subtitled Asian upload (e.g., Vietnamese fan-sub on a [Vietsub + Pinyin] Chinese song).
+ * 2) Chinese/Japanese/Korean lyrics mistakenly saved on a non-Asian song (e.g., Chinese Kugou hit on a Vietnamese song).
  */
 export function isStaleNonNativeCachedTrack(
   track: AnnotatedTrack,
@@ -538,15 +588,24 @@ export function isStaleNonNativeCachedTrack(
 ): boolean {
   if (track.source !== 'lrc') return false;
   if (track.isInstrumental || track.provider === 'youtube-ai') return false;
-  if (!isSubtitledForeignUpload(rawTitle, descriptionText)) return false;
 
   const combinedOriginal = track.lines.map((l) => l.original).join('');
-  if (countNativeScriptChars(combinedOriginal) >= 6) {
-    return false;
+  const nativeChars = countNativeScriptChars(combinedOriginal);
+  const expectsAsian = isSubtitledForeignUpload(rawTitle, descriptionText);
+
+  if (expectsAsian) {
+    return nativeChars < 6;
   }
 
-  // Track has virtually no native CJK/Kana/Hangul script despite video being a subtitled Asian upload
-  return true;
+  // Non-Asian song mistakenly cached a Chinese/Japanese/Korean database match
+  if (rawTitle.trim().length > 0 && nativeChars >= 12) {
+    const totalLetters = (combinedOriginal.match(/\p{L}/gu) ?? []).length;
+    if (nativeChars / Math.max(1, totalLetters) > 0.25) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**

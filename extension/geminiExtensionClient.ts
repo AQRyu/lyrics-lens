@@ -25,9 +25,9 @@ import {
   rankLrclibCandidates,
 } from '../src/shared/lrcMatcher.ts';
 import {
+  detectLyricsLanguageProfile,
   ensureReliablePronunciation,
   isCantoneseLanguageHint,
-  isChineseLyrics,
 } from '../src/shared/localPronunciation.ts';
 import { extractYouTubeVideoId } from '../src/shared/lrcParser.ts';
 import { searchSecondarySyncedProviders } from '../src/shared/lyricsProviders.ts';
@@ -213,7 +213,7 @@ export async function fetchLrclibInExtension(params: {
     });
   };
 
-  // 3. Fallback search with standard cleaned query if needed
+  // 3. Fallback search with standard cleaned query + title-only search (handles covers like "Viên Đá Nhỏ - Tịch Dương Cover")
   const baseQuery =
     params.query || [params.artistName, params.trackName].filter(Boolean).join(' ').trim();
   if (baseQuery && (!preferNative || !hasSyncedCloseMatch())) {
@@ -221,9 +221,33 @@ export async function fetchLrclibInExtension(params: {
     allCandidates.push(...found);
     secondaryQueries.push(baseQuery);
   }
+  if (
+    params.trackName &&
+    params.trackName.length >= 2 &&
+    params.trackName.toLowerCase() !== baseQuery.toLowerCase() &&
+    (!preferNative || !hasSyncedCloseMatch()) &&
+    !hasSyncedCloseMatch()
+  ) {
+    const titleOnlyFound = await searchLrclibQuery(params.trackName);
+    allCandidates.push(...titleOnlyFound);
+    secondaryQueries.push(params.trackName);
+  }
+  if (
+    params.artistName &&
+    params.artistName.length >= 2 &&
+    params.artistName.toLowerCase() !== baseQuery.toLowerCase() &&
+    allCandidates.length === 0
+  ) {
+    const altFound = await searchLrclibQuery(params.artistName);
+    allCandidates.push(...altFound);
+  }
 
   // 4. Multi-source synced LRC fallback (Kugou + NetEase Cloud Music over pure HTTPS)
-  if (!hasSyncedCloseMatch() && (nativeTitles.length > 0 || secondaryQueries.length > 0)) {
+  if (
+    !hasSyncedCloseMatch() &&
+    (preferNative || nativeTitles.length > 0 || allCandidates.length === 0) &&
+    (nativeTitles.length > 0 || secondaryQueries.length > 0)
+  ) {
     const combinedTitleArtist =
       nativeTitles[0] && nativeArtists[0] ? `${nativeTitles[0]} ${nativeArtists[0]}` : '';
     const prioritized = Array.from(
@@ -325,6 +349,7 @@ export async function fetchLrclibInExtension(params: {
 
   const ranked = rankLrclibCandidates(allCandidates, {
     rawTitle,
+    expectedTitle: params.trackName || undefined,
     descriptionText,
     durationSec: params.duration,
     nativeTitles,
@@ -421,11 +446,21 @@ export async function annotateBatchInExtension(params: {
     }
   }
 
-  const cantoneseTrack = isCantoneseLanguageHint(
-    parsed.detectedLanguage,
-    parsed.pronunciationSystem
-  );
-  const mandarinChineseTrack = !cantoneseTrack && isChineseLyrics(safeLines);
+  const langProfile = detectLyricsLanguageProfile(safeLines, {
+    title: params.trackTitle,
+    artist: params.artist,
+    detectedLanguage: parsed.detectedLanguage,
+    pronunciationSystem: parsed.pronunciationSystem,
+  });
+  const cantoneseTrack =
+    langProfile === 'zh-cantonese' ||
+    isCantoneseLanguageHint(
+      parsed.detectedLanguage,
+      parsed.pronunciationSystem,
+      params.trackTitle,
+      params.artist
+    );
+  const mandarinChineseTrack = !cantoneseTrack && langProfile === 'zh-mandarin';
 
   return {
     detectedLanguage: mandarinChineseTrack
@@ -443,6 +478,8 @@ export async function annotateBatchInExtension(params: {
         pronunciation: ensureReliablePronunciation(src.original, hit?.pronunciation, undefined, {
           detectedLanguage: parsed.detectedLanguage,
           pronunciationSystem: parsed.pronunciationSystem,
+          title: params.trackTitle,
+          artist: params.artist,
         }),
         translation: hit?.translation ?? '',
       };

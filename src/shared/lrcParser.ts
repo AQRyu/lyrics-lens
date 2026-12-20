@@ -123,13 +123,22 @@ export function cleanVideoTitle(rawTitle: string): { artist: string; title: stri
   for (const sep of separators) {
     const idx = cleaned.indexOf(sep);
     if (idx > 0) {
-      const artist = cleaned.slice(0, idx).trim();
-      const title = cleaned
+      const left = cleaned.slice(0, idx).trim();
+      const right = cleaned
         .slice(idx + sep.length)
         .replace(/[」》]+$/, '')
         .trim();
-      if (artist && title) {
-        return { artist, title, query: `${artist} ${title}` };
+      if (left && right) {
+        // Common Vietnamese / Asian YouTube cover pattern: "Viên Đá Nhỏ - Tịch Dương Cover"
+        if (/\bcover\b/i.test(right) && !/\bcover\b/i.test(left)) {
+          const cleanArtist = right.replace(/\s*\b(?:cover|by)\b\s*/gi, ' ').replace(/\s{2,}/g, ' ').trim();
+          return {
+            artist: cleanArtist,
+            title: left,
+            query: cleanArtist ? `${cleanArtist} ${left}` : left,
+          };
+        }
+        return { artist: left, title: right, query: `${left} ${right}` };
       }
     }
   }

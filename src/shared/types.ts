@@ -1,6 +1,7 @@
 export type PipelineMode = 'lrc' | 'live';
 export type LyricsProvider = 'lrclib' | 'kugou' | 'netease' | 'youtube-ai' | 'custom';
 export type OverlayViewMode = 'card' | 'subtitle';
+export type PronunciationStyle = 'standard' | 'karaoke';
 
 export interface LiveDebugLogEntry {
   id: string;
@@ -121,6 +122,7 @@ export interface OverlayPreferences {
   modelPreference?: string;
   autoFetchNewSongs?: boolean;
   viewMode?: OverlayViewMode;
+  pronunciationStyle?: PronunciationStyle;
   fontScale?: number;
   opacity?: number;
   showLogs?: boolean;
@@ -183,6 +185,7 @@ export const DEFAULT_OVERLAY_PREFS: OverlayPreferences = {
   modelPreference: 'auto',
   autoFetchNewSongs: false,
   viewMode: 'card',
+  pronunciationStyle: 'standard',
   fontScale: 1,
   opacity: 0.92,
   showLogs: false,

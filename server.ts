@@ -35,9 +35,9 @@ import {
   rankLrclibCandidates,
 } from './src/shared/lrcMatcher.ts';
 import {
+  detectLyricsLanguageProfile,
   ensureReliablePronunciation,
   isCantoneseLanguageHint,
-  isChineseLyrics,
 } from './src/shared/localPronunciation.ts';
 import { searchSecondarySyncedProviders } from './src/shared/lyricsProviders.ts';
 import type { LrcLine, LrclibTrack } from './src/shared/types.ts';
@@ -474,10 +474,37 @@ async function startServer() {
           allCandidates.push(...found);
           secondaryQueries.push(initialQuery);
         }
+        // If combined "artist + title" missed (common for covers like "Viên Đá Nhỏ - Tịch Dương Cover"),
+        // also query LRCLIB by song title alone before escalating to regional CJK providers or Gemini.
+        if (
+          trackName &&
+          trackName.length >= 2 &&
+          trackName.toLowerCase() !== initialQuery.toLowerCase() &&
+          !hasNativeSyncedYet()
+        ) {
+          const titleOnlyFound = await queryLrclibSearch(trackName);
+          allCandidates.push(...titleOnlyFound);
+          secondaryQueries.push(trackName);
+        }
+        // Handle "Song Title - Artist" ordering where cleanVideoTitle placed song title in artistName
+        if (
+          artistName &&
+          artistName.length >= 2 &&
+          artistName.toLowerCase() !== initialQuery.toLowerCase() &&
+          allCandidates.length === 0
+        ) {
+          const altFound = await queryLrclibSearch(artistName);
+          allCandidates.push(...altFound);
+        }
       }
 
       // 4. Multi-source synced LRC fallback (Kugou + NetEase Cloud Music over HTTPS)
-      if (!hasNativeSyncedYet() && (nativeTitles.length > 0 || secondaryQueries.length > 0)) {
+      //    Only query CJK-centric providers when the video expects Asian script OR LRCLIB found zero results.
+      if (
+        !hasNativeSyncedYet() &&
+        (preferNative || nativeTitles.length > 0 || allCandidates.length === 0) &&
+        (nativeTitles.length > 0 || secondaryQueries.length > 0)
+      ) {
         const combinedTitleArtist =
           nativeTitles[0] && nativeArtists[0] ? `${nativeTitles[0]} ${nativeArtists[0]}` : '';
         const prioritized = Array.from(
@@ -554,6 +581,7 @@ async function startServer() {
 
       const ranked = rankLrclibCandidates(allCandidates, {
         rawTitle,
+        expectedTitle: trackName || undefined,
         descriptionText,
         durationSec,
         nativeTitles,
@@ -666,11 +694,14 @@ async function startServer() {
       }
     }
 
-    const cantoneseTrack = isCantoneseLanguageHint(
-      parsed.detectedLanguage,
-      parsed.pronunciationSystem
-    );
-    const mandarinChineseTrack = !cantoneseTrack && isChineseLyrics(safeLines);
+    const langProfile = detectLyricsLanguageProfile(safeLines, {
+      detectedLanguage: parsed.detectedLanguage,
+      pronunciationSystem: parsed.pronunciationSystem,
+    });
+    const cantoneseTrack =
+      langProfile === 'zh-cantonese' ||
+      isCantoneseLanguageHint(parsed.detectedLanguage, parsed.pronunciationSystem);
+    const mandarinChineseTrack = !cantoneseTrack && langProfile === 'zh-mandarin';
 
     return {
       detectedLanguage: mandarinChineseTrack
@@ -944,7 +975,16 @@ async function startServer() {
       }
 
       const parsed = JSON.parse(rawText);
-      res.json({ ...parsed, usedModel });
+      const safePronunciation = ensureReliablePronunciation(
+        cleanedLine,
+        parsed.pronunciation,
+        undefined,
+        {
+          detectedLanguage: parsed.detectedLanguage,
+          pronunciationSystem: parsed.pronunciationSystem,
+        }
+      );
+      res.json({ ...parsed, pronunciation: safePronunciation, usedModel });
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });

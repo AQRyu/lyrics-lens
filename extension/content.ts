@@ -7,9 +7,10 @@ import {
 } from '../src/shared/lrcParser.ts';
 import {
   buildInstantPronunciationMap,
+  detectLyricsLanguageProfile,
   ensureReliablePronunciation,
   isCantoneseLanguageHint,
-  isChineseLyrics,
+  isSameLanguageTrack,
 } from '../src/shared/localPronunciation.ts';
 import { isStaleNonNativeCachedTrack } from '../src/shared/lrcMatcher.ts';
 import {
@@ -511,9 +512,65 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       void saveExtensionOverlayPrefs({ offsetMs: 0 });
     }
 
-    // Immediately display native lyrics + instant tone-marked Pinyin (<1ms) while Gemini translates
-    const instantPron = buildInstantPronunciationMap(parsedLines);
-    const chineseTrack = isChineseLyrics(parsedLines);
+    // Zero-API same-language fast path (e.g., Vietnamese lyrics when targetLanguage is Vietnamese, or English -> English)
+    const sameLangCheck = isSameLanguageTrack(parsedLines, prefs.targetLanguage, {
+      title: match.trackName,
+      artist: match.artistName,
+    });
+    if (sameLangCheck.isSame) {
+      const directTrack: AnnotatedTrack = {
+        cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
+        videoId,
+        title: match.trackName,
+        artist: match.artistName,
+        source: 'lrc',
+        provider: match.provider || 'lrclib',
+        detectedLanguage: sameLangCheck.languageLabel,
+        pronunciationSystem: 'None',
+        targetLanguage: prefs.targetLanguage,
+        offsetMs: prefs.offsetMs,
+        displayLayers: {
+          showOriginal: prefs.showOriginal,
+          showPronunciation: prefs.showPronunciation,
+          showTranslation: prefs.showTranslation,
+        },
+        lrclibId: match.id,
+        durationSec: match.duration,
+        isTimingEstimated,
+        cachedAt: Date.now(),
+        lines: parsedLines.map((l, i) => ({
+          id: `${videoId}-direct-${match.id}-${i}-${l.startTimeMs}`,
+          startTimeMs: l.startTimeMs,
+          original: l.original,
+          pronunciation: '',
+          translation: '',
+          isFinal: true,
+        })),
+      };
+      await saveCachedExtensionTrack(directTrack);
+      pushDebugLog(
+        'lrc',
+        'success',
+        `Same-language ${sameLangCheck.languageLabel} track — loaded directly (0 AI calls)`,
+        (directTrack.provider || 'lrclib').toUpperCase()
+      );
+      activeTrack = directTrack;
+      wasFromCache = false;
+      isLoading = false;
+      loadingLabel = '';
+      renderOverlay();
+      return;
+    }
+
+    // Immediately display native lyrics + instant local pronunciation (<1ms for Mandarin/Korean/Japanese Kana)
+    const instantPron = buildInstantPronunciationMap(parsedLines, {
+      title: match.trackName,
+      artist: match.artistName,
+    });
+    const langProfile = detectLyricsLanguageProfile(parsedLines, {
+      title: match.trackName,
+      artist: match.artistName,
+    });
     activeTrack = {
       cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
       videoId,
@@ -557,11 +614,15 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       throw new Error(batchRes?.error || 'Gemini batch annotation failed.');
     }
 
-    const isCantonese = isCantoneseLanguageHint(
-      batchRes.data.detectedLanguage,
-      batchRes.data.pronunciationSystem
-    );
-    const isMandarin = !isCantonese && chineseTrack;
+    const isCantonese =
+      langProfile === 'zh-cantonese' ||
+      isCantoneseLanguageHint(
+        batchRes.data.detectedLanguage,
+        batchRes.data.pronunciationSystem,
+        match.trackName,
+        match.artistName
+      );
+    const isMandarin = !isCantonese && langProfile === 'zh-mandarin';
 
     const track: AnnotatedTrack = {
       cacheKey: buildCacheKey(videoId, prefs.targetLanguage),
@@ -603,6 +664,8 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
             {
               detectedLanguage: batchRes.data.detectedLanguage,
               pronunciationSystem: batchRes.data.pronunciationSystem,
+              title: match.trackName,
+              artist: match.artistName,
             }
           ),
           translation: l.translation,
