@@ -1,8 +1,17 @@
 node_modules/
 build/
 dist/
+dist-extension/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+.aistudio/
+public/assets/aistudio/
+firebase-applet-config.json
+*.pem
+*.crx
+*.zip
+.vscode/
+.idea/

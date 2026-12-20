@@ -1,7 +1,21 @@
 {
-  "name": "react-example",
-  "private": true,
-  "version": "0.0.0",
+  "name": "lyriclens",
+  "version": "1.2.0",
+  "description": "Synced multilingual lyrics Web Studio and Chrome Manifest V3 extension with pronunciation guides, translations, and AI video/audio transcription.",
+  "license": "MIT",
+  "keywords": [
+    "lyrics",
+    "lrc",
+    "lrclib",
+    "chrome-extension",
+    "manifest-v3",
+    "language-learning",
+    "pinyin",
+    "jyutping",
+    "romaji",
+    "subtitles",
+    "multilingual"
+  ],
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

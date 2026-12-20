@@ -67,6 +67,9 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   let currentCanonicalVideoId = '';
   let activeVideoEl: HTMLVideoElement | null = null;
   let rafId = 0;
+  let liveClockTimerId = 0;
+  let spaNavTimerId = 0;
+  let contextInvalidated = false;
   let pipelineSeq = 0;
   let debugLogs: LiveDebugLogEntry[] = [];
   let lastKnownYouTubeMeta: { videoId: string; title: string; description: string } = {
@@ -74,6 +77,46 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     title: '',
     description: '',
   };
+
+  function isExtensionContextValid(): boolean {
+    try {
+      return Boolean(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function handleContextInvalidated(): void {
+    if (contextInvalidated) return;
+    contextInvalidated = true;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (liveClockTimerId) {
+      window.clearInterval(liveClockTimerId);
+      liveClockTimerId = 0;
+    }
+    if (spaNavTimerId) {
+      window.clearInterval(spaNavTimerId);
+      spaNavTimerId = 0;
+    }
+    window.removeEventListener('yt-navigate-finish', handleSpaNavigation);
+    window.removeEventListener('popstate', handleSpaNavigation);
+    isLoading = false;
+    loadingLabel = '';
+    errorMsg = 'LyricLens extension was reloaded — refresh this tab (F5) to reconnect.';
+    renderOverlay();
+  }
+
+  function formatRuntimeError(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/Extension context invalidated/i.test(raw) || !isExtensionContextValid()) {
+      handleContextInvalidated();
+      return 'LyricLens extension was reloaded — refresh this tab (F5) to reconnect.';
+    }
+    return raw;
+  }
 
   function pushDebugLog(
     stage: LiveDebugLogEntry['stage'],
@@ -409,6 +452,10 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   function startPlaybackSyncLoop(): void {
     if (rafId) cancelAnimationFrame(rafId);
     const loop = () => {
+      if (contextInvalidated || !isExtensionContextValid()) {
+        handleContextInvalidated();
+        return;
+      }
       if (!activeVideoEl || !document.contains(activeVideoEl)) {
         activeVideoEl = findPrimaryVideoElement();
       }
@@ -421,7 +468,11 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   }
 
   // Send real player clock heartbeats to offscreen tab-capture engine while Live Mode runs
-  window.setInterval(() => {
+  liveClockTimerId = window.setInterval(() => {
+    if (contextInvalidated || !isExtensionContextValid()) {
+      handleContextInvalidated();
+      return;
+    }
     if (mode === 'live' && (liveStatus === 'listening' || liveStatus === 'connecting')) {
       chrome.runtime
         .sendMessage({
@@ -719,7 +770,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       if (mySeq !== pipelineSeq) return;
       isLoading = false;
       loadingLabel = '';
-      errorMsg = err instanceof Error ? err.message : String(err);
+      errorMsg = formatRuntimeError(err);
       pushDebugLog('gemini', 'error', errorMsg);
       renderOverlay();
     } finally {
@@ -828,7 +879,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       if (mySeq !== pipelineSeq) return;
       isLoading = false;
       loadingLabel = '';
-      errorMsg = err instanceof Error ? err.message : String(err);
+      errorMsg = formatRuntimeError(err);
       renderOverlay();
     }
   }
@@ -892,6 +943,9 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   }
 
   async function mountOverlay(): Promise<void> {
+    // Remove any orphaned shadow host left behind by a previously reloaded extension context
+    document.querySelectorAll('#lyriclens-shadow-host').forEach((el) => el.remove());
+
     prefs = await getExtensionOverlayPrefs();
     globalDefaultLayers = {
       showOriginal: prefs.showOriginal,
@@ -1089,12 +1143,16 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   }
 
   function handleSpaNavigation(): void {
+    if (contextInvalidated || !isExtensionContextValid()) {
+      handleContextInvalidated();
+      return;
+    }
     void handleSongTransition(false);
   }
 
   window.addEventListener('yt-navigate-finish', handleSpaNavigation);
   window.addEventListener('popstate', handleSpaNavigation);
-  window.setInterval(handleSpaNavigation, 800);
+  spaNavTimerId = window.setInterval(handleSpaNavigation, 800);
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message?.type) {
