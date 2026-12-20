@@ -2,11 +2,13 @@ import {
   DEFAULT_OVERLAY_PREFS,
   type AnnotatedTrack,
   type OverlayPreferences,
+  type TrackDisplayLayers,
 } from '../shared/types.ts';
 import { buildCacheKey } from '../shared/lrcParser.ts';
 
 const TRACK_CACHE_INDEX_KEY = 'lyriclens:track_cache_index';
 const OVERLAY_PREFS_KEY = 'lyriclens:overlay_prefs';
+const SONG_DISPLAY_LAYERS_KEY = 'lyriclens:song_display_layers';
 
 function readIndex(): string[] {
   try {
@@ -60,6 +62,61 @@ export function updateCachedTrackOffset(
   const existing = getCachedTrack(videoId, targetLanguage);
   if (!existing) return;
   saveCachedTrack({ ...existing, offsetMs });
+}
+
+interface StoredSongLayersMap {
+  [videoId: string]: TrackDisplayLayers & { updatedAt: number };
+}
+
+function readSongLayersMap(): StoredSongLayersMap {
+  try {
+    const raw = localStorage.getItem(SONG_DISPLAY_LAYERS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as StoredSongLayersMap) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getSongDisplayLayers(videoId: string): TrackDisplayLayers | null {
+  if (!videoId) return null;
+  const entry = readSongLayersMap()[videoId];
+  if (!entry) return null;
+  return {
+    showOriginal: Boolean(entry.showOriginal),
+    showPronunciation: Boolean(entry.showPronunciation),
+    showTranslation: Boolean(entry.showTranslation),
+  };
+}
+
+export function saveSongDisplayLayers(
+  videoId: string,
+  layers: TrackDisplayLayers,
+  targetLanguage?: string
+): void {
+  if (!videoId) return;
+  try {
+    const map = readSongLayersMap();
+    map[videoId] = {
+      showOriginal: Boolean(layers.showOriginal),
+      showPronunciation: Boolean(layers.showPronunciation),
+      showTranslation: Boolean(layers.showTranslation),
+      updatedAt: Date.now(),
+    };
+    const entries = Object.entries(map).sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+    const trimmed = Object.fromEntries(entries.slice(0, 300));
+    localStorage.setItem(SONG_DISPLAY_LAYERS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors
+  }
+
+  if (targetLanguage) {
+    const existing = getCachedTrack(videoId, targetLanguage);
+    if (existing) {
+      saveCachedTrack({ ...existing, displayLayers: { ...layers } });
+    }
+  }
 }
 
 export function listCachedTracks(): AnnotatedTrack[] {

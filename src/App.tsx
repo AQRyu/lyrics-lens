@@ -38,10 +38,12 @@ import {
   clearAllCachedTracks,
   deleteCachedTrack,
   getCachedTrack,
+  getSongDisplayLayers,
   listCachedTracks,
   loadOverlayPreferences,
   saveCachedTrack,
   saveOverlayPreferences,
+  saveSongDisplayLayers,
   updateCachedTrackOffset,
 } from './services/cacheStore.ts';
 import { LiveAudioBridge, type LiveAudioInputSource } from './services/liveAudioBridge.ts';
@@ -150,6 +152,20 @@ export default function App() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
+
+  const resolveDisplayLayersForSong = useCallback(
+    (videoId: string, cached?: AnnotatedTrack | null) => {
+      const saved = getSongDisplayLayers(videoId) ?? cached?.displayLayers;
+      if (saved) return saved;
+      const globalPrefs = loadOverlayPreferences();
+      return {
+        showOriginal: globalPrefs.showOriginal,
+        showPronunciation: globalPrefs.showPronunciation,
+        showTranslation: globalPrefs.showTranslation,
+      };
+    },
+    []
+  );
 
   const getActiveMediaElement = useCallback((): HTMLMediaElement | null => {
     if (activeYouTube) return null;
@@ -267,13 +283,12 @@ export default function App() {
           setWasFromCache(true);
           setIsAnnotating(false);
           setLoadingLabel('');
-          if (typeof cached.offsetMs === 'number') {
-            setPrefs((prev) => {
-              const next = { ...prev, offsetMs: cached.offsetMs ?? 0 };
-              saveOverlayPreferences(next);
-              return next;
-            });
-          }
+          const layers = resolveDisplayLayersForSong(params.videoId, cached);
+          setPrefs((prev) => ({
+            ...prev,
+            offsetMs: cached.offsetMs ?? 0,
+            ...layers,
+          }));
           return;
         }
       }
@@ -348,6 +363,11 @@ export default function App() {
           targetLanguage: params.targetLanguage,
           usedModel: response.usedModel,
           offsetMs: prefs.offsetMs,
+          displayLayers: getSongDisplayLayers(params.videoId) ?? {
+            showOriginal: prefs.showOriginal,
+            showPronunciation: prefs.showPronunciation,
+            showTranslation: prefs.showTranslation,
+          },
           lrclibId: params.lrclibId,
           provider: params.provider || 'lrclib',
           durationSec: params.durationSec,
@@ -384,7 +404,14 @@ export default function App() {
         }
       }
     },
-    [prefs.modelPreference, prefs.offsetMs]
+    [
+      prefs.modelPreference,
+      prefs.offsetMs,
+      prefs.showOriginal,
+      prefs.showPronunciation,
+      prefs.showTranslation,
+      resolveDisplayLayersForSong,
+    ]
   );
 
   // Helper to process a matched LRCLIB record (synced LRC or plain lyrics fallback)
@@ -478,11 +505,12 @@ export default function App() {
           setCurrentParsedLines(
             cached.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
           );
-          setPrefs((prev) => {
-            const next = { ...prev, offsetMs: cached.offsetMs ?? 0 };
-            saveOverlayPreferences(next);
-            return next;
-          });
+          const layers = resolveDisplayLayersForSong(canonicalId, cached);
+          setPrefs((prev) => ({
+            ...prev,
+            offsetMs: cached.offsetMs ?? 0,
+            ...layers,
+          }));
           notify(`Restored saved lyrics for "${cached.title}" (0 API calls)`);
           return;
         }
@@ -620,7 +648,10 @@ export default function App() {
         setCurrentTimeMs(0);
         setTitleInput(meta.title);
         setArtistInput('');
-        setCurrentVideoId(`yt:${meta.videoId}`);
+        const canonicalId = `yt:${meta.videoId}`;
+        setCurrentVideoId(canonicalId);
+        const layers = resolveDisplayLayersForSong(canonicalId);
+        setPrefs((prev) => ({ ...prev, offsetMs: 0, ...layers }));
 
         await fetchLyricsForYouTubeSong(meta.videoId, meta.title, targetLang);
       } catch (err) {
@@ -633,6 +664,7 @@ export default function App() {
       prefs.targetLanguage,
       getActiveMediaElement,
       uploadedMedia,
+      resolveDisplayLayersForSong,
       fetchLyricsForYouTubeSong,
     ]
   );
@@ -674,31 +706,39 @@ export default function App() {
         setCurrentParsedLines(
           cached.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
         );
-        setPrefs((prev) => {
-          const next = { ...prev, offsetMs: cached.offsetMs ?? 0 };
-          saveOverlayPreferences(next);
-          return next;
-        });
+        const layers = resolveDisplayLayersForSong(canonicalId, cached);
+        setPrefs((prev) => ({
+          ...prev,
+          offsetMs: cached.offsetMs ?? 0,
+          ...layers,
+        }));
         notify(`Restored saved lyrics for "${cached.title}" (0 API calls)`);
         return;
       }
 
-      // 2. Unsaved playlist song: clear previous song's lyrics cleanly
+      // 2. Unsaved playlist song: clear previous song's lyrics cleanly & restore this song's saved layers (or global default)
       setActiveTrack(null);
       setWasFromCache(false);
       setCurrentParsedLines([]);
-      setPrefs((prev) => {
-        const next = { ...prev, offsetMs: 0 };
-        saveOverlayPreferences(next);
-        return next;
-      });
+      const layers = resolveDisplayLayersForSong(canonicalId);
+      setPrefs((prev) => ({
+        ...prev,
+        offsetMs: 0,
+        ...layers,
+      }));
 
       // 3. Only auto-fetch unsaved playlist songs if user enabled Auto-fetch
       if (prefs.autoFetchNewSongs) {
         await fetchLyricsForYouTubeSong(info.videoId, info.title, prefs.targetLanguage);
       }
     },
-    [prefs.targetLanguage, prefs.autoFetchNewSongs, notify, fetchLyricsForYouTubeSong]
+    [
+      prefs.targetLanguage,
+      prefs.autoFetchNewSongs,
+      notify,
+      resolveDisplayLayersForSong,
+      fetchLyricsForYouTubeSong,
+    ]
   );
 
   // Auto-load the user's requested YouTube test video on initial mount
@@ -711,22 +751,78 @@ export default function App() {
 
   const handleUpdatePrefs = useCallback(
     (partial: Partial<OverlayPreferences>) => {
+      const hasLayerChange =
+        typeof partial.showOriginal === 'boolean' ||
+        typeof partial.showPronunciation === 'boolean' ||
+        typeof partial.showTranslation === 'boolean';
+
       setPrefs((prev) => {
-        const next = {
+        const next: OverlayPreferences = {
           ...prev,
           ...partial,
           position: partial.position ? { ...partial.position } : prev.position,
         };
-        saveOverlayPreferences(next);
+
+        if (hasLayerChange && currentVideoId) {
+          // Remember Original / Pronunciation / Translation per song without overwriting global defaults for other songs
+          saveSongDisplayLayers(
+            currentVideoId,
+            {
+              showOriginal: next.showOriginal,
+              showPronunciation: next.showPronunciation,
+              showTranslation: next.showTranslation,
+            },
+            next.targetLanguage
+          );
+          const storedGlobal = loadOverlayPreferences();
+          saveOverlayPreferences({
+            ...next,
+            showOriginal: storedGlobal.showOriginal,
+            showPronunciation: storedGlobal.showPronunciation,
+            showTranslation: storedGlobal.showTranslation,
+          });
+        } else {
+          saveOverlayPreferences(next);
+        }
+
         return next;
       });
+
+      if (hasLayerChange && currentVideoId) {
+        setActiveTrack((prev) =>
+          prev && prev.videoId === currentVideoId
+            ? {
+                ...prev,
+                displayLayers: {
+                  showOriginal: partial.showOriginal ?? prev.displayLayers?.showOriginal ?? prefs.showOriginal,
+                  showPronunciation:
+                    partial.showPronunciation ??
+                    prev.displayLayers?.showPronunciation ??
+                    prefs.showPronunciation,
+                  showTranslation:
+                    partial.showTranslation ??
+                    prev.displayLayers?.showTranslation ??
+                    prefs.showTranslation,
+                },
+              }
+            : prev
+        );
+        setCachedTracks(listCachedTracks());
+      }
+
       // Persist per-song timing sync offset whenever user adjusts -0.5s / +0.5s
       if (typeof partial.offsetMs === 'number' && currentVideoId) {
         updateCachedTrackOffset(currentVideoId, prefs.targetLanguage, partial.offsetMs);
         setCachedTracks(listCachedTracks());
       }
     },
-    [currentVideoId, prefs.targetLanguage]
+    [
+      currentVideoId,
+      prefs.targetLanguage,
+      prefs.showOriginal,
+      prefs.showPronunciation,
+      prefs.showTranslation,
+    ]
   );
 
   const handleTargetLanguageChange = useCallback(
@@ -805,7 +901,8 @@ export default function App() {
       setArtistInput(sample.artist);
       setCurrentVideoId(sample.id);
       setLrcResults([]);
-      handleUpdatePrefs({ offsetMs: 0 });
+      const sampleLayers = resolveDisplayLayersForSong(sample.id);
+      setPrefs((prev) => ({ ...prev, offsetMs: 0, ...sampleLayers }));
 
       void runBatchAnnotation({
         videoId: sample.id,
@@ -815,7 +912,13 @@ export default function App() {
         targetLanguage: prefs.targetLanguage,
       });
     },
-    [getActiveMediaElement, uploadedMedia, handleUpdatePrefs, runBatchAnnotation, prefs.targetLanguage]
+    [
+      getActiveMediaElement,
+      uploadedMedia,
+      resolveDisplayLayersForSong,
+      runBatchAnnotation,
+      prefs.targetLanguage,
+    ]
   );
 
   const handleUploadLocalMedia = useCallback(
@@ -839,10 +942,13 @@ export default function App() {
       setDurationMs(0);
       setTitleInput(parsed.title || cleanName);
       setArtistInput(parsed.artist);
-      setCurrentVideoId(`local:${cleanName}`);
+      const localId = `local:${cleanName}`;
+      setCurrentVideoId(localId);
+      const localLayers = resolveDisplayLayersForSong(localId);
+      setPrefs((prev) => ({ ...prev, offsetMs: 0, ...localLayers }));
       notify(`Loaded ${file.name} — click Fetch LRC or switch to Live Audio`);
     },
-    [getActiveMediaElement, uploadedMedia, notify]
+    [getActiveMediaElement, uploadedMedia, resolveDisplayLayersForSong, notify]
   );
 
   const handleSearchLrclib = useCallback(async () => {
@@ -1426,7 +1532,13 @@ export default function App() {
               setCurrentParsedLines(
                 track.lines.map((l) => ({ startTimeMs: l.startTimeMs, original: l.original }))
               );
-              handleUpdatePrefs({ targetLanguage: track.targetLanguage });
+              const layers = resolveDisplayLayersForSong(track.videoId, track);
+              setPrefs((prev) => ({
+                ...prev,
+                targetLanguage: track.targetLanguage,
+                offsetMs: track.offsetMs ?? 0,
+                ...layers,
+              }));
               setActiveTab('studio');
               notify(`Loaded "${track.title}" from local cache`);
             }}

@@ -26912,6 +26912,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
 
   // extension/storage.ts
   var PREFS_STORAGE_KEY = "lyriclens_overlay_prefs";
+  var SONG_LAYERS_STORAGE_KEY = "lyriclens_song_display_layers";
   async function getExtensionOverlayPrefs() {
     const result = await chrome.storage.local.get(PREFS_STORAGE_KEY);
     const stored = result[PREFS_STORAGE_KEY];
@@ -26954,6 +26955,40 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     const existing = await getCachedExtensionTrack(videoId, targetLanguage);
     if (!existing) return;
     await saveCachedExtensionTrack({ ...existing, offsetMs });
+  }
+  async function getExtensionSongDisplayLayers(videoId) {
+    if (!videoId) return null;
+    const res = await chrome.storage.local.get(SONG_LAYERS_STORAGE_KEY);
+    const map2 = res[SONG_LAYERS_STORAGE_KEY] ?? {};
+    const entry = map2[videoId];
+    if (!entry) return null;
+    return {
+      showOriginal: Boolean(entry.showOriginal),
+      showPronunciation: Boolean(entry.showPronunciation),
+      showTranslation: Boolean(entry.showTranslation)
+    };
+  }
+  async function saveExtensionSongDisplayLayers(videoId, layers, targetLanguage) {
+    if (!videoId) return;
+    const res = await chrome.storage.local.get(SONG_LAYERS_STORAGE_KEY);
+    const map2 = {
+      ...res[SONG_LAYERS_STORAGE_KEY] ?? {},
+      [videoId]: {
+        showOriginal: Boolean(layers.showOriginal),
+        showPronunciation: Boolean(layers.showPronunciation),
+        showTranslation: Boolean(layers.showTranslation),
+        updatedAt: Date.now()
+      }
+    };
+    const entries = Object.entries(map2).sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+    const trimmed = Object.fromEntries(entries.slice(0, 300));
+    await chrome.storage.local.set({ [SONG_LAYERS_STORAGE_KEY]: trimmed });
+    if (targetLanguage) {
+      const existing = await getCachedExtensionTrack(videoId, targetLanguage);
+      if (existing) {
+        await saveCachedExtensionTrack({ ...existing, displayLayers: { ...layers } });
+      }
+    }
   }
 
   // extension/content.ts
@@ -27143,6 +27178,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     let overlayVisible = true;
     let mode = "lrc";
     let prefs = { ...DEFAULT_OVERLAY_PREFS };
+    let globalDefaultLayers = {
+      showOriginal: DEFAULT_OVERLAY_PREFS.showOriginal,
+      showPronunciation: DEFAULT_OVERLAY_PREFS.showPronunciation,
+      showTranslation: DEFAULT_OVERLAY_PREFS.showTranslation
+    };
     let activeTrack = null;
     let wasFromCache = false;
     let candidates = [];
@@ -27237,6 +27277,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
         targetLanguage: prefs.targetLanguage,
         usedModel: batchRes.data.usedModel,
         offsetMs: prefs.offsetMs,
+        displayLayers: {
+          showOriginal: prefs.showOriginal,
+          showPronunciation: prefs.showPronunciation,
+          showTranslation: prefs.showTranslation
+        },
         lrclibId: match.id,
         durationSec: match.duration,
         isTimingEstimated,
@@ -27269,6 +27314,11 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       loadingLabel = "";
       renderOverlay();
     }
+    async function resolveLayersForSong(videoId, cached) {
+      const saved = await getExtensionSongDisplayLayers(videoId) ?? cached?.displayLayers;
+      if (saved) return saved;
+      return { ...globalDefaultLayers };
+    }
     async function restoreSavedSongIfPresent(videoId) {
       const cached = await getCachedExtensionTrack(videoId, prefs.targetLanguage);
       if (!cached) return "miss";
@@ -27277,6 +27327,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       if (isStaleNonNativeCachedTrack(cached, pageTitle, descText)) {
         return "stale";
       }
+      const layers = await resolveLayersForSong(videoId, cached);
       activeTrack = cached;
       wasFromCache = true;
       noNativeMatchReason = void 0;
@@ -27284,7 +27335,7 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       isLoading = false;
       loadingLabel = "";
       errorMsg = null;
-      prefs = { ...prefs, offsetMs: cached.offsetMs ?? 0 };
+      prefs = { ...prefs, offsetMs: cached.offsetMs ?? 0, ...layers };
       renderOverlay();
       return "restored";
     }
@@ -27369,7 +27420,9 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
       isLoading = false;
       loadingLabel = "";
       errorMsg = null;
-      prefs = { ...prefs, offsetMs: 0 };
+      const nextSongLayers = await resolveLayersForSong(nextVideoId);
+      if (nextVideoId !== currentCanonicalVideoId) return;
+      prefs = { ...prefs, offsetMs: 0, ...nextSongLayers };
       activeVideoEl = findPrimaryVideoElement();
       renderOverlay();
       const host = window.location.hostname;
@@ -27399,18 +27452,54 @@ ${"=".repeat(Math.min(60, (title + artist).length))}
     }
     async function mountOverlay() {
       prefs = await getExtensionOverlayPrefs();
+      globalDefaultLayers = {
+        showOriginal: prefs.showOriginal,
+        showPronunciation: prefs.showPronunciation,
+        showTranslation: prefs.showTranslation
+      };
       activeVideoEl = findPrimaryVideoElement();
       currentCanonicalVideoId = getCanonicalVideoId();
       overlay = new ShadowLyricsOverlay(
         document.documentElement,
         {
           onUpdatePrefs: (partial) => {
+            const hasLayerChange = typeof partial.showOriginal === "boolean" || typeof partial.showPronunciation === "boolean" || typeof partial.showTranslation === "boolean";
             prefs = {
               ...prefs,
               ...partial,
               position: partial.position ? { ...partial.position } : prefs.position
             };
-            void saveExtensionOverlayPrefs(partial);
+            if (hasLayerChange && currentCanonicalVideoId) {
+              const nextLayers = {
+                showOriginal: prefs.showOriginal,
+                showPronunciation: prefs.showPronunciation,
+                showTranslation: prefs.showTranslation
+              };
+              void saveExtensionSongDisplayLayers(
+                currentCanonicalVideoId,
+                nextLayers,
+                prefs.targetLanguage
+              );
+              if (activeTrack && activeTrack.videoId === currentCanonicalVideoId) {
+                activeTrack = { ...activeTrack, displayLayers: nextLayers };
+              }
+              const nonLayerPartial = { ...partial };
+              delete nonLayerPartial.showOriginal;
+              delete nonLayerPartial.showPronunciation;
+              delete nonLayerPartial.showTranslation;
+              if (Object.keys(nonLayerPartial).length > 0) {
+                void saveExtensionOverlayPrefs(nonLayerPartial);
+              }
+            } else {
+              if (hasLayerChange) {
+                globalDefaultLayers = {
+                  showOriginal: prefs.showOriginal,
+                  showPronunciation: prefs.showPronunciation,
+                  showTranslation: prefs.showTranslation
+                };
+              }
+              void saveExtensionOverlayPrefs(partial);
+            }
             if (typeof partial.offsetMs === "number" && currentCanonicalVideoId) {
               void updateCachedExtensionTrackOffset(
                 currentCanonicalVideoId,

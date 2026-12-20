@@ -54,6 +54,12 @@ export interface SingleLineAnnotationResponse {
   usedModel?: string;
 }
 
+export interface TrackDisplayLayers {
+  showOriginal: boolean;
+  showPronunciation: boolean;
+  showTranslation: boolean;
+}
+
 export interface AnnotatedTrack {
   cacheKey: string;
   videoId: string;
@@ -66,6 +72,7 @@ export interface AnnotatedTrack {
   targetLanguage: string;
   usedModel?: string;
   offsetMs?: number;
+  displayLayers?: TrackDisplayLayers;
   lrclibId?: number;
   durationSec?: number;
   isTimingEstimated?: boolean;

@@ -2,11 +2,13 @@ import {
   DEFAULT_OVERLAY_PREFS,
   type AnnotatedTrack,
   type OverlayPreferences,
+  type TrackDisplayLayers,
 } from '../src/shared/types.ts';
 import { buildCacheKey } from '../src/shared/lrcParser.ts';
 
 const API_KEY_STORAGE_KEY = 'lyriclens_gemini_api_key';
 const PREFS_STORAGE_KEY = 'lyriclens_overlay_prefs';
+const SONG_LAYERS_STORAGE_KEY = 'lyriclens_song_display_layers';
 
 export async function getExtensionApiKey(): Promise<string> {
   const result = await chrome.storage.local.get(API_KEY_STORAGE_KEY);
@@ -77,4 +79,51 @@ export async function updateCachedExtensionTrackOffset(
   const existing = await getCachedExtensionTrack(videoId, targetLanguage);
   if (!existing) return;
   await saveCachedExtensionTrack({ ...existing, offsetMs });
+}
+
+interface StoredExtSongLayersMap {
+  [videoId: string]: TrackDisplayLayers & { updatedAt: number };
+}
+
+export async function getExtensionSongDisplayLayers(
+  videoId: string
+): Promise<TrackDisplayLayers | null> {
+  if (!videoId) return null;
+  const res = await chrome.storage.local.get(SONG_LAYERS_STORAGE_KEY);
+  const map = (res[SONG_LAYERS_STORAGE_KEY] as StoredExtSongLayersMap | undefined) ?? {};
+  const entry = map[videoId];
+  if (!entry) return null;
+  return {
+    showOriginal: Boolean(entry.showOriginal),
+    showPronunciation: Boolean(entry.showPronunciation),
+    showTranslation: Boolean(entry.showTranslation),
+  };
+}
+
+export async function saveExtensionSongDisplayLayers(
+  videoId: string,
+  layers: TrackDisplayLayers,
+  targetLanguage?: string
+): Promise<void> {
+  if (!videoId) return;
+  const res = await chrome.storage.local.get(SONG_LAYERS_STORAGE_KEY);
+  const map: StoredExtSongLayersMap = {
+    ...((res[SONG_LAYERS_STORAGE_KEY] as StoredExtSongLayersMap | undefined) ?? {}),
+    [videoId]: {
+      showOriginal: Boolean(layers.showOriginal),
+      showPronunciation: Boolean(layers.showPronunciation),
+      showTranslation: Boolean(layers.showTranslation),
+      updatedAt: Date.now(),
+    },
+  };
+  const entries = Object.entries(map).sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  const trimmed = Object.fromEntries(entries.slice(0, 300));
+  await chrome.storage.local.set({ [SONG_LAYERS_STORAGE_KEY]: trimmed });
+
+  if (targetLanguage) {
+    const existing = await getCachedExtensionTrack(videoId, targetLanguage);
+    if (existing) {
+      await saveCachedExtensionTrack({ ...existing, displayLayers: { ...layers } });
+    }
+  }
 }
