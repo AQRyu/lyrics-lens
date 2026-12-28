@@ -1,12 +1,15 @@
 import type { LrcLine } from '../src/shared/types.ts';
+import { maskSecretText } from '../src/shared/secretMask.ts';
 import {
   annotateBatchInExtension,
+  annotateSingleLineInExtension,
   fetchLrclibInExtension,
   lookupWordBreakdownInExtension,
   searchLrclibManualInExtension,
+  testExtensionApiKey,
   transcribeYouTubeVideoInExtension,
 } from './geminiExtensionClient.ts';
-import { getExtensionApiKey } from './storage.ts';
+import { getExtensionApiKey, getExtensionOverlayPrefs } from './storage.ts';
 
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 let activeLiveTabId: number | null = null;
@@ -51,6 +54,13 @@ async function ensureContentScriptInjected(tabId: number): Promise<void> {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Reject messages from outside this extension
+  if (sender.id !== chrome.runtime.id) {
+    return false;
+  }
+
+  const isExtensionContext = !sender.tab;
+
   const handleAsync = async () => {
     switch (message?.type) {
       case 'LYRICLENS_START_LIVE': {
@@ -59,7 +69,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           throw new Error('Save your Gemini API key in the LyricLens popup first.');
         }
 
-        const tabId = await resolveTargetTabId(message.tabId ?? sender.tab?.id);
+        // Content scripts may only capture their own tab; only extension UI (popup) may specify a target tabId.
+        const requestedTabId = isExtensionContext ? message.tabId : sender.tab?.id;
+        const tabId = await resolveTargetTabId(requestedTabId);
         await ensureContentScriptInjected(tabId);
         await ensureOffscreenDocument();
 
@@ -109,6 +121,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'LYRICLENS_STOP_LIVE': {
+        if (!isExtensionContext && sender.tab?.id !== activeLiveTabId) {
+          throw new Error('Unauthorized stop-live request.');
+        }
         activeLiveTabId = null;
         try {
           await chrome.runtime.sendMessage({ type: 'LYRICLENS_OFFSCREEN_STOP' });
@@ -119,6 +134,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'LYRICLENS_LIVE_CLOCK': {
+        if (sender.tab && activeLiveTabId !== null && sender.tab.id !== activeLiveTabId) {
+          return { ok: false, error: 'Clock update ignored for non-active tab.' };
+        }
         try {
           await chrome.runtime.sendMessage({
             type: 'LYRICLENS_OFFSCREEN_CLOCK',
@@ -137,6 +155,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'LYRICLENS_LIVE_INTERIM':
       case 'LYRICLENS_LIVE_FINAL':
       case 'LYRICLENS_DEBUG_LOG': {
+        // Only internal extension contexts (offscreen document) may relay live stream events to tabs
+        if (!isExtensionContext) {
+          return { ok: false, error: 'Unauthorized relay message.' };
+        }
         const targetTab = message.tabId ?? activeLiveTabId;
         if (typeof targetTab === 'number') {
           chrome.tabs.sendMessage(targetTab, message).catch(() => {});
@@ -145,7 +167,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'LYRICLENS_LOOKUP_LRC': {
-        const apiKey = await getExtensionApiKey();
+        const [apiKey, storedPrefs] = await Promise.all([
+          getExtensionApiKey(),
+          getExtensionOverlayPrefs(),
+        ]);
         const result = await fetchLrclibInExtension({
           trackName: message.trackName,
           artistName: message.artistName,
@@ -155,6 +180,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           descriptionText: message.descriptionText,
           videoId: message.videoId,
           apiKey: apiKey || undefined,
+          lrclibOnly: Boolean(storedPrefs.lrclibOnly),
         });
         return { ok: true, ...result };
       }
@@ -174,9 +200,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'LYRICLENS_SEARCH_LRC_MANUAL': {
+        const storedPrefs = await getExtensionOverlayPrefs();
         const results = await searchLrclibManualInExtension({
           query: String(message.query || ''),
           duration: typeof message.duration === 'number' ? message.duration : undefined,
+          lrclibOnly: Boolean(storedPrefs.lrclibOnly),
         });
         return { ok: true, results };
       }
@@ -211,7 +239,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return { ok: true, data: breakdown };
       }
 
+      case 'LYRICLENS_ANNOTATE_LINE': {
+        const apiKey = await getExtensionApiKey();
+        if (!apiKey) {
+          throw new Error('Add your Gemini API key in the LyricLens extension popup.');
+        }
+        const annotated = await annotateSingleLineInExtension({
+          apiKey,
+          line: String(message.line || ''),
+          previousLines: Array.isArray(message.previousLines)
+            ? (message.previousLines as string[])
+            : [],
+          targetLanguage: String(message.targetLanguage || 'English'),
+        });
+        return { ok: true, data: annotated };
+      }
+
       case 'LYRICLENS_INJECT_AND_TOGGLE': {
+        if (!isExtensionContext) {
+          throw new Error('Unauthorized overlay toggle request.');
+        }
         const tabId = await resolveTargetTabId(message.tabId);
         await ensureContentScriptInjected(tabId);
         await chrome.tabs.sendMessage(tabId, {
@@ -222,10 +269,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'LYRICLENS_TRIGGER_LRC_SEARCH': {
+        if (!isExtensionContext) {
+          throw new Error('Unauthorized LRC trigger request.');
+        }
         const tabId = await resolveTargetTabId(message.tabId);
         await ensureContentScriptInjected(tabId);
         await chrome.tabs.sendMessage(tabId, message);
         return { ok: true };
+      }
+
+      case 'LYRICLENS_TEST_API_KEY': {
+        if (!isExtensionContext) {
+          throw new Error('Unauthorized API key test request.');
+        }
+        const keyToTest =
+          typeof message.apiKey === 'string' && message.apiKey.trim()
+            ? message.apiKey.trim()
+            : await getExtensionApiKey();
+        if (!keyToTest) {
+          throw new Error('Enter a Gemini API key first.');
+        }
+        const verified = await testExtensionApiKey(keyToTest);
+        return { ok: true, model: verified.model };
       }
 
       default:
@@ -236,10 +301,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleAsync()
     .then((res) => sendResponse(res))
     .catch((err) => {
-      sendResponse({
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const rawError = err instanceof Error ? err.message : String(err);
+      const messageKey = typeof message?.apiKey === 'string' ? message.apiKey : '';
+      void getExtensionApiKey()
+        .catch(() => '')
+        .then((storedKey) => {
+          sendResponse({
+            ok: false,
+            error: maskSecretText(rawError, [storedKey, messageKey], 320),
+          });
+        });
     });
 
   return true;

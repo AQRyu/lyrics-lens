@@ -38,7 +38,33 @@ export function FloatingOverlayHost({
         onUpdatePrefs: (partial) => callbacksRef.current.onUpdatePrefs(partial),
         onTargetLanguageChange: (lang) => callbacksRef.current.onTargetLanguageChange(lang),
         onSeekToMs: (ms) => callbacksRef.current.onSeekToMs?.(ms),
+        onSetPlaybackRate: (rate) => callbacksRef.current.onSetPlaybackRate?.(rate),
         onCopySuccess: (msg) => callbacksRef.current.onCopySuccess?.(msg),
+        onLoadCurrentSong: () => callbacksRef.current.onLoadCurrentSong?.(),
+        onRefreshSong: () => callbacksRef.current.onRefreshSong?.(),
+        onSelectCandidate: (candidate) => callbacksRef.current.onSelectCandidate?.(candidate),
+        onManualSearchLrclib: (query) =>
+          callbacksRef.current.onManualSearchLrclib
+            ? callbacksRef.current.onManualSearchLrclib(query)
+            : Promise.resolve([]),
+        onSaveCustomTimings: (lines, opts) =>
+          callbacksRef.current.onSaveCustomTimings?.(lines, opts),
+        onLookupWord: (params) => {
+          if (!callbacksRef.current.onLookupWord) {
+            return Promise.reject(new Error('Word lookup unavailable.'));
+          }
+          return callbacksRef.current.onLookupWord(params);
+        },
+        onAnnotateLine: (params) => {
+          if (!callbacksRef.current.onAnnotateLine) {
+            return Promise.reject(new Error('AI line annotation unavailable.'));
+          }
+          return callbacksRef.current.onAnnotateLine(params);
+        },
+        onToggleVisible: () => callbacksRef.current.onToggleVisible?.(),
+        onStartLiveMode: () => callbacksRef.current.onStartLiveMode?.(),
+        onTranscribeYouTubeVideo: () => callbacksRef.current.onTranscribeYouTubeVideo?.(),
+        onClearDebugLogs: () => callbacksRef.current.onClearDebugLogs?.(),
         onClose: callbacksRef.current.onClose
           ? () => callbacksRef.current.onClose?.()
           : undefined,

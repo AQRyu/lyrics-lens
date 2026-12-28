@@ -4,7 +4,6 @@ import {
   Copy,
   FileAudio,
   Loader2,
-  Mic,
   MonitorSpeaker,
   Radio,
   RefreshCw,
@@ -39,6 +38,8 @@ interface StudioInspectorProps {
   onModelPreferenceChange: (model: string) => void;
   autoFetchNewSongs: boolean;
   onAutoFetchNewSongsChange: (enabled: boolean) => void;
+  lrclibOnly: boolean;
+  onLrclibOnlyChange: (enabled: boolean) => void;
   isSearchingLrc: boolean;
   isAnnotating: boolean;
   lrcResults: LrclibTrack[];
@@ -75,6 +76,8 @@ export function StudioInspector({
   onModelPreferenceChange,
   autoFetchNewSongs,
   onAutoFetchNewSongsChange,
+  lrclibOnly,
+  onLrclibOnlyChange,
   isSearchingLrc,
   isAnnotating,
   lrcResults,
@@ -240,6 +243,32 @@ export function StudioInspector({
             />
           </button>
         </div>
+
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-[#0B0D11] px-3 py-2">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-200">Privacy: LRCLIB only</div>
+            <div className="text-[11px] text-slate-400">
+              {lrclibOnly
+                ? 'Skips Kugou & NetEase servers when searching lyrics'
+                : 'Uses LRCLIB + Kugou & NetEase for wider CJK coverage'}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={lrclibOnly}
+            onClick={() => onLrclibOnlyChange(!lrclibOnly)}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+              lrclibOnly ? 'bg-amber-500' : 'bg-white/15'
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[#0B0D11] transition-transform ${
+                lrclibOnly ? 'translate-x-4.5' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
       </div>
 
       {/* Mode A: Synced LRC + Batch AI Annotation */}
@@ -256,7 +285,9 @@ export function StudioInspector({
               <label htmlFor="ll-title-input" className="text-xs font-medium text-slate-300">
                 Video Title or Song Query
               </label>
-              <span className="text-[11px] text-slate-500">LRCLIB · Kugou · NetEase</span>
+              <span className="text-[11px] text-slate-500">
+                {lrclibOnly ? 'LRCLIB only' : 'LRCLIB · Kugou · NetEase'}
+              </span>
             </div>
 
             <input
@@ -447,7 +478,7 @@ export function StudioInspector({
         <div className="flex flex-1 flex-col gap-4 p-4">
           <div className="flex flex-col gap-2">
             <span className="text-xs font-medium text-slate-300">Audio Capture Source</span>
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
                 disabled={isLiveActive}
@@ -474,26 +505,11 @@ export function StudioInspector({
                 <FileAudio className="h-3.5 w-3.5 shrink-0" />
                 Local File
               </button>
-              <button
-                type="button"
-                disabled={isLiveActive}
-                onClick={() => onLiveSourceChange('microphone')}
-                className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap ${
-                  liveSource === 'microphone'
-                    ? 'border-amber-500/60 bg-amber-500/10 text-amber-300'
-                    : 'border-white/10 bg-[#0B0D11] text-slate-300 hover:border-white/20'
-                }`}
-              >
-                <Mic className="h-3.5 w-3.5 shrink-0" />
-                Mic
-              </button>
             </div>
             <p className="text-[11.5px] leading-relaxed text-slate-400">
               {liveSource === 'tab-audio'
-                ? 'Captures clean digital audio directly from YouTube, Spotify, or this browser tab (no microphone noise). Select the tab and check "Share tab audio".'
-                : liveSource === 'media-element'
-                  ? 'Captures an uploaded local audio/video file directly while keeping speakers connected.'
-                  : 'Optional microphone fallback for singing or external speakers near your device.'}
+                ? 'Captures clean digital audio directly from YouTube, Spotify, or this browser tab (never microphone). Select the tab and check "Share tab audio".'
+                : 'Captures an uploaded local audio/video file directly while keeping speakers connected.'}
             </p>
           </div>
 

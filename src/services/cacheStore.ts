@@ -5,6 +5,13 @@ import {
   type TrackDisplayLayers,
 } from '../shared/types.ts';
 import { buildCacheKey } from '../shared/lrcParser.ts';
+import {
+  createBackupPayload,
+  mergeOverlayPreferences,
+  parseBackupPayload,
+  type BackupImportSummary,
+  type LyricLensBackupPayload,
+} from '../shared/backupStore.ts';
 
 const TRACK_CACHE_INDEX_KEY = 'lyriclens:track_cache_index';
 const OVERLAY_PREFS_KEY = 'lyriclens:overlay_prefs';
@@ -40,16 +47,48 @@ export function getCachedTrack(videoId: string, targetLanguage: string): Annotat
   }
 }
 
-export function saveCachedTrack(track: AnnotatedTrack): void {
+const MAX_CACHED_TRACKS = 200;
+
+export function saveCachedTrack(track: AnnotatedTrack): boolean {
+  const idx = readIndex();
+  const deduped = Array.from(new Set([track.cacheKey, ...idx]));
+  const kept = deduped.slice(0, MAX_CACHED_TRACKS);
+  const evicted = deduped.slice(MAX_CACHED_TRACKS);
+  for (const oldKey of evicted) {
+    try {
+      localStorage.removeItem(oldKey);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  const serialized = JSON.stringify(track);
   try {
-    localStorage.setItem(track.cacheKey, JSON.stringify(track));
-    const idx = readIndex();
-    idx.unshift(track.cacheKey);
-    // Keep up to 200 saved songs in localStorage
-    const trimmed = Array.from(new Set(idx)).slice(0, 200);
-    writeIndex(trimmed);
+    localStorage.setItem(track.cacheKey, serialized);
+    writeIndex(kept);
+    return true;
   } catch {
-    // Ignore storage quota errors
+    // Storage quota reached — evict up to 10 oldest tracks and retry once
+    let trimmed = [...kept];
+    for (let attempt = 0; attempt < 2 && trimmed.length > 1; attempt++) {
+      const dropCount = Math.min(5, trimmed.length - 1);
+      const toDrop = trimmed.splice(trimmed.length - dropCount, dropCount);
+      for (const oldKey of toDrop) {
+        try {
+          localStorage.removeItem(oldKey);
+        } catch {
+          // Ignore
+        }
+      }
+      try {
+        localStorage.setItem(track.cacheKey, serialized);
+        writeIndex(trimmed);
+        return true;
+      } catch {
+        // Continue evicting
+      }
+    }
+    return false;
   }
 }
 
@@ -181,4 +220,47 @@ export function saveOverlayPreferences(prefs: OverlayPreferences): void {
   } catch {
     // Ignore errors
   }
+}
+
+export function exportLocalBackup(): LyricLensBackupPayload {
+  return createBackupPayload({
+    prefs: loadOverlayPreferences(),
+    songDisplayLayers: readSongLayersMap(),
+    tracks: listCachedTracks(),
+  });
+}
+
+export function importLocalBackup(jsonText: string): BackupImportSummary {
+  const parsed = parseBackupPayload(jsonText);
+
+  for (const track of parsed.tracks) {
+    saveCachedTrack(track);
+  }
+
+  const importedLayerKeys = Object.keys(parsed.songDisplayLayers);
+  if (importedLayerKeys.length > 0) {
+    try {
+      const merged: StoredSongLayersMap = {
+        ...readSongLayersMap(),
+        ...parsed.songDisplayLayers,
+      };
+      const entries = Object.entries(merged).sort(
+        (a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0)
+      );
+      localStorage.setItem(SONG_DISPLAY_LAYERS_KEY, JSON.stringify(Object.fromEntries(entries.slice(0, 400))));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  if (parsed.prefs) {
+    const mergedPrefs = mergeOverlayPreferences(loadOverlayPreferences(), parsed.prefs);
+    saveOverlayPreferences(mergedPrefs);
+  }
+
+  return {
+    tracksImported: parsed.tracks.length,
+    songLayersImported: importedLayerKeys.length,
+    prefsImported: Boolean(parsed.prefs),
+  };
 }

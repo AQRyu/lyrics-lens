@@ -13,6 +13,7 @@ import {
   isSameLanguageTrack,
 } from '../src/shared/localPronunciation.ts';
 import { isStaleNonNativeCachedTrack } from '../src/shared/lrcMatcher.ts';
+import { maskSecretText } from '../src/shared/secretMask.ts';
 import {
   DEFAULT_OVERLAY_PREFS,
   type AnnotatedLine,
@@ -78,6 +79,13 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     title: '',
     description: '',
   };
+  let cachedPageTitle = '';
+  let cachedPageTitleQueryHint = '';
+  let cachedPageTitleAt = 0;
+  let lastLoopPlaybackMs = -1;
+  let lastLoopPaused: boolean | null = null;
+  let lastLoopVideoId = '';
+  let lastLoopPlaybackRate = 1;
 
   function isExtensionContextValid(): boolean {
     try {
@@ -104,6 +112,8 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     }
     window.removeEventListener('yt-navigate-finish', handleSpaNavigation);
     window.removeEventListener('popstate', handleSpaNavigation);
+    document.removeEventListener('fullscreenchange', syncFullscreenMount);
+    document.removeEventListener('webkitfullscreenchange', syncFullscreenMount);
     isLoading = false;
     loadingLabel = '';
     errorMsg = 'LyricLens extension was reloaded — refresh this tab (F5) to reconnect.';
@@ -116,7 +126,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       handleContextInvalidated();
       return 'LyricLens extension was reloaded — refresh this tab (F5) to reconnect.';
     }
-    return raw;
+    return maskSecretText(raw, [], 320);
   }
 
   function pushDebugLog(
@@ -396,6 +406,13 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     return false;
   }
 
+  function getActivePlaybackRate(): number {
+    if (activeVideoEl && Number.isFinite(activeVideoEl.playbackRate) && activeVideoEl.playbackRate > 0) {
+      return Math.round(activeVideoEl.playbackRate * 100) / 100;
+    }
+    return 1;
+  }
+
   function getActiveVideoDurationSec(): number | undefined {
     if (activeVideoEl && Number.isFinite(activeVideoEl.duration) && activeVideoEl.duration > 5) {
       return Math.round(activeVideoEl.duration);
@@ -417,17 +434,38 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     return undefined;
   }
 
-  function renderOverlay(): void {
+  function getCachedPageTitle(forceRefresh = false): { pageTitle: string; queryHint: string } {
+    const now = Date.now();
+    if (!forceRefresh && cachedPageTitle && now - cachedPageTitleAt < 1500) {
+      return { pageTitle: cachedPageTitle, queryHint: cachedPageTitleQueryHint };
+    }
+    const pageTitle = extractPageVideoTitle();
+    if (pageTitle !== cachedPageTitle || !cachedPageTitleQueryHint) {
+      cachedPageTitle = pageTitle;
+      cachedPageTitleQueryHint = pageTitle ? cleanVideoTitle(pageTitle).title || pageTitle : '';
+    }
+    cachedPageTitleAt = now;
+    return { pageTitle: cachedPageTitle, queryHint: cachedPageTitleQueryHint };
+  }
+
+  function renderOverlay(forceTitleRefresh = false): void {
     if (!overlay) return;
     const currentTimeMs = getActivePlaybackTimeMs();
     const lines = mode === 'live' ? liveLines : (activeTrack?.lines ?? []);
-    const pageTitle = extractPageVideoTitle();
+    const { pageTitle, queryHint } = getCachedPageTitle(forceTitleRefresh);
+
+    lastLoopPlaybackMs = currentTimeMs;
+    lastLoopPaused = getActivePlaybackPaused();
+    lastLoopVideoId = currentCanonicalVideoId;
+    const playbackRate = getActivePlaybackRate();
+    lastLoopPlaybackRate = playbackRate;
 
     overlay.update({
       mode,
       track: activeTrack,
       lines,
       currentTimeMs,
+      playbackRate,
       interimText: mode === 'live' ? interimText : '',
       liveStatus,
       isLoading,
@@ -435,7 +473,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       error: errorMsg,
       isSavedFromCache: mode === 'lrc' && wasFromCache,
       candidates,
-      searchQueryHint: activeTrack?.title || cleanVideoTitle(pageTitle).title || pageTitle,
+      searchQueryHint: activeTrack?.title || queryHint,
       noNativeMatchReason: mode === 'lrc' ? noNativeMatchReason : undefined,
       emptyPrompt:
         mode === 'lrc' && !activeTrack && !noNativeMatchReason && pageTitle
@@ -452,16 +490,31 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
 
   function startPlaybackSyncLoop(): void {
     if (rafId) cancelAnimationFrame(rafId);
-    const loop = () => {
+    let lastTickAt = 0;
+    const loop = (now: number) => {
       if (contextInvalidated || !isExtensionContextValid()) {
         handleContextInvalidated();
         return;
       }
-      if (!activeVideoEl || !document.contains(activeVideoEl)) {
-        activeVideoEl = findPrimaryVideoElement();
-      }
-      if (overlayVisible && (mode === 'lrc' || mode === 'live')) {
-        renderOverlay();
+      // Run at ~12–15 Hz while playing (or immediately on seek/resume) and stay idle while paused
+      if (now - lastTickAt >= 65) {
+        lastTickAt = now;
+        if (!activeVideoEl || !document.contains(activeVideoEl)) {
+          activeVideoEl = findPrimaryVideoElement();
+        }
+        if (overlayVisible && (mode === 'lrc' || mode === 'live')) {
+          const currentTimeMs = getActivePlaybackTimeMs();
+          const paused = getActivePlaybackPaused();
+          const playbackRate = getActivePlaybackRate();
+          const timeMoved = Math.abs(currentTimeMs - lastLoopPlaybackMs) >= 45;
+          const stateChanged =
+            paused !== lastLoopPaused ||
+            currentCanonicalVideoId !== lastLoopVideoId ||
+            Math.abs(playbackRate - lastLoopPlaybackRate) > 0.01;
+          if (timeMoved || stateChanged) {
+            renderOverlay(false);
+          }
+        }
       }
       rafId = requestAnimationFrame(loop);
     };
@@ -954,6 +1007,9 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     }
 
     currentCanonicalVideoId = nextVideoId;
+    cachedPageTitle = '';
+    cachedPageTitleQueryHint = '';
+    cachedPageTitleAt = 0;
     pipelineSeq += 1;
     activeTrack = null;
     wasFromCache = false;
@@ -969,7 +1025,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     if (nextVideoId !== currentCanonicalVideoId) return;
     prefs = { ...prefs, offsetMs: 0, ...nextSongLayers };
     activeVideoEl = findPrimaryVideoElement();
-    renderOverlay();
+    renderOverlay(true);
 
     const host = window.location.hostname;
     const isSupportedMusicSurface =
@@ -1091,6 +1147,14 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
             renderOverlay();
           }
         },
+        onSetPlaybackRate: (rate) => {
+          const vid = activeVideoEl || findPrimaryVideoElement();
+          if (vid) {
+            const clamped = Math.max(0.25, Math.min(2, rate));
+            vid.playbackRate = clamped;
+            renderOverlay();
+          }
+        },
         onLoadCurrentSong: () => {
           void runModeAPipeline(undefined, undefined, { forceFetch: true });
         },
@@ -1125,20 +1189,31 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
           }
           return [];
         },
-        onSaveCustomTimings: (updatedLines) => {
+        onSaveCustomTimings: (updatedLines, options) => {
           if (!activeTrack) return;
+          const shouldResetOffset = options?.resetOffset !== false;
+          const nextOffsetMs = shouldResetOffset ? 0 : prefs.offsetMs;
           const updatedTrack: AnnotatedTrack = {
             ...activeTrack,
             isTimingEstimated: false,
-            offsetMs: 0,
+            offsetMs: nextOffsetMs,
             lines: updatedLines,
             cachedAt: Date.now(),
           };
           activeTrack = updatedTrack;
-          prefs = { ...prefs, offsetMs: 0 };
-          void saveExtensionOverlayPrefs({ offsetMs: 0 });
+          currentRawLinesCount = updatedLines.length;
+          if (shouldResetOffset) {
+            prefs = { ...prefs, offsetMs: 0 };
+            void saveExtensionOverlayPrefs({ offsetMs: 0 });
+          }
           void saveCachedExtensionTrack(updatedTrack);
-          pushDebugLog('sync', 'success', `Saved Tap-to-Sync timestamps (${updatedLines.length} lines)`);
+          pushDebugLog(
+            'sync',
+            'success',
+            options?.reason === 'edit'
+              ? `Saved inline lyric edit (${updatedLines.length} lines)`
+              : `Saved Tap-to-Sync timestamps (${updatedLines.length} lines)`
+          );
           renderOverlay();
         },
         onLookupWord: async ({ word, line }) => {
@@ -1153,6 +1228,26 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
             throw new Error(res?.error || 'Word lookup failed.');
           }
           return res.data as WordBreakdown;
+        },
+        onAnnotateLine: async ({ line, previousLines }) => {
+          const res = await chrome.runtime.sendMessage({
+            type: 'LYRICLENS_ANNOTATE_LINE',
+            line,
+            previousLines,
+            targetLanguage: prefs.targetLanguage,
+          });
+          if (!res?.ok || !res.data) {
+            throw new Error(res?.error || 'AI line re-translation failed.');
+          }
+          return {
+            pronunciation: String(res.data.pronunciation ?? ''),
+            translation: String(res.data.translation ?? ''),
+          };
+        },
+        onToggleVisible: () => {
+          overlayVisible = !overlayVisible;
+          overlay?.setVisible(overlayVisible);
+          renderOverlay();
         },
         onClearDebugLogs: () => {
           debugLogs = [];
@@ -1212,6 +1307,18 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     }
     void handleSongTransition(false);
   }
+
+  function syncFullscreenMount(): void {
+    if (!overlay) return;
+    const fsEl =
+      document.fullscreenElement ||
+      (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement;
+    const nextMount = fsEl instanceof HTMLElement ? fsEl : document.documentElement;
+    overlay.attachToMountTarget(nextMount);
+  }
+
+  document.addEventListener('fullscreenchange', syncFullscreenMount);
+  document.addEventListener('webkitfullscreenchange', syncFullscreenMount);
 
   window.addEventListener('yt-navigate-finish', handleSpaNavigation);
   window.addEventListener('popstate', handleSpaNavigation);
@@ -1316,18 +1423,27 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   });
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'local' || !changes.lyriclens_overlay_prefs?.newValue) return;
-    const updated = changes.lyriclens_overlay_prefs.newValue as Partial<OverlayPreferences>;
-    prefs = {
-      ...prefs,
-      pronunciationStyle: updated.pronunciationStyle ?? prefs.pronunciationStyle,
-      autoFetchNewSongs: updated.autoFetchNewSongs ?? prefs.autoFetchNewSongs,
-      fontScale: updated.fontScale ?? prefs.fontScale,
-      opacity: updated.opacity ?? prefs.opacity,
-      viewMode: updated.viewMode ?? prefs.viewMode,
-    };
-    renderOverlay();
+    if (areaName !== 'local') return;
+    if (changes.lyriclens_overlay_prefs?.newValue) {
+      const updated = changes.lyriclens_overlay_prefs.newValue as Partial<OverlayPreferences>;
+      prefs = {
+        ...prefs,
+        pronunciationStyle: updated.pronunciationStyle ?? prefs.pronunciationStyle,
+        transitionStyle: updated.transitionStyle ?? prefs.transitionStyle,
+        calmHighlight: updated.calmHighlight ?? prefs.calmHighlight,
+        autoFetchNewSongs: updated.autoFetchNewSongs ?? prefs.autoFetchNewSongs,
+        lrclibOnly: updated.lrclibOnly ?? prefs.lrclibOnly,
+        autoHideControls: updated.autoHideControls ?? prefs.autoHideControls,
+        fontScale: updated.fontScale ?? prefs.fontScale,
+        opacity: updated.opacity ?? prefs.opacity,
+        viewMode: updated.viewMode ?? prefs.viewMode,
+        size: updated.size,
+      };
+      renderOverlay();
+    }
   });
 
-  void mountOverlay();
+  void mountOverlay().then(() => {
+    syncFullscreenMount();
+  });
 }

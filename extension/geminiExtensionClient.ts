@@ -41,24 +41,72 @@ import type {
 } from '../src/shared/types.ts';
 
 const LRCLIB_USER_AGENT = 'LyricLens Chrome Extension v1.2 (https://lrclib.net)';
+const extensionModelCooldownUntil = new Map<string, number>();
+
+function parseGeminiJson<T>(raw: string): T {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned) as T;
+}
+
+export async function testExtensionApiKey(apiKey: string): Promise<{ model: string }> {
+  const cleaned = apiKey.trim();
+  if (!cleaned) {
+    throw new Error('Enter a valid Gemini API key.');
+  }
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1', {
+    credentials: 'omit',
+    headers: { 'x-goog-api-key': cleaned },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (res.status === 400 || res.status === 401 || res.status === 403) {
+    throw new Error('Gemini API key was rejected. Double-check the key in Google AI Studio.');
+  }
+  if (!res.ok) {
+    throw new Error(`Gemini API returned HTTP ${res.status}. Try again shortly.`);
+  }
+  return { model: 'Gemini API ready' };
+}
 
 async function runExtensionModelFallback<T>(
   preferredModel: string | undefined,
   execute: (spec: AnnotationModelSpec) => Promise<T>,
   customChain?: AnnotationModelSpec[]
 ): Promise<{ data: T; usedModel: string }> {
-  const chain = customChain ?? getModelChain(preferredModel);
+  const fullChain = customChain ?? getModelChain(preferredModel);
+  const now = Date.now();
+  const ready = fullChain.filter((m) => (extensionModelCooldownUntil.get(m.id) ?? 0) <= now);
+  const cooling = fullChain.filter((m) => (extensionModelCooldownUntil.get(m.id) ?? 0) > now);
+  const chain =
+    !preferredModel || preferredModel === 'auto'
+      ? ready.length > 0
+        ? [...ready, ...cooling]
+        : fullChain
+      : [
+          fullChain[0],
+          ...ready.filter((m) => m.id !== fullChain[0].id),
+          ...cooling.filter((m) => m.id !== fullChain[0].id),
+        ];
+
   let lastErr: unknown;
   for (let i = 0; i < chain.length; i++) {
     const spec = chain[i];
     try {
       const data = await execute(spec);
+      extensionModelCooldownUntil.delete(spec.id);
       return { data, usedModel: spec.id };
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
         throw err;
+      }
+      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Rate limit')) {
+        const cooldownMs = msg.includes('per day') ? 30 * 60 * 1000 : 2 * 60 * 1000;
+        extensionModelCooldownUntil.set(spec.id, Date.now() + cooldownMs);
       }
       if (i === chain.length - 1) throw err;
     }
@@ -67,25 +115,36 @@ async function runExtensionModelFallback<T>(
 }
 
 async function searchLrclibQuery(q: string): Promise<LrclibTrack[]> {
-  const trimmed = q.trim();
+  const trimmed = q.trim().slice(0, 220);
   if (!trimmed) return [];
-  const res = await fetch(
-    `https://lrclib.net/api/search?${new URLSearchParams({ q: trimmed }).toString()}`,
-    { headers: { 'User-Agent': LRCLIB_USER_AGENT } }
-  );
-  if (!res.ok) return [];
-  const list = (await res.json()) as LrclibTrack[];
-  if (!Array.isArray(list)) return [];
-  return list.filter((t) => Boolean(t.syncedLyrics || t.plainLyrics));
+  try {
+    const res = await fetch(
+      `https://lrclib.net/api/search?${new URLSearchParams({ q: trimmed }).toString()}`,
+      {
+        credentials: 'omit',
+        headers: { 'User-Agent': LRCLIB_USER_AGENT },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    if (!res.ok) return [];
+    const list = (await res.json()) as LrclibTrack[];
+    if (!Array.isArray(list)) return [];
+    return list.filter((t) => Boolean(t.syncedLyrics || t.plainLyrics));
+  } catch {
+    return [];
+  }
 }
 
 export async function searchLrclibManualInExtension(params: {
   query: string;
   duration?: number;
+  lrclibOnly?: boolean;
 }): Promise<LrclibTrack[]> {
   const [lrclibList, secondaryList] = await Promise.all([
     searchLrclibQuery(params.query),
-    searchSecondarySyncedProviders([params.query], params.duration),
+    params.lrclibOnly
+      ? Promise.resolve<LrclibTrack[]>([])
+      : searchSecondarySyncedProviders([params.query], params.duration),
   ]);
   const ranked = rankLrclibCandidates([...lrclibList, ...secondaryList], {
     rawTitle: params.query,
@@ -104,6 +163,7 @@ export async function fetchLrclibInExtension(params: {
   descriptionText?: string;
   videoId?: string;
   apiKey?: string;
+  lrclibOnly?: boolean;
 }): Promise<{
   match: LrclibTrack | null;
   candidates: LrclibTrack[];
@@ -167,14 +227,20 @@ export async function fetchLrclibInExtension(params: {
     if (params.duration && params.duration > 0) {
       qs.set('duration', String(Math.round(params.duration)));
     }
-    const getRes = await fetch(`https://lrclib.net/api/get?${qs.toString()}`, {
-      headers: { 'User-Agent': LRCLIB_USER_AGENT },
-    });
-    if (getRes.ok) {
-      const item = (await getRes.json()) as LrclibTrack;
-      if (item && (item.syncedLyrics || item.plainLyrics)) {
-        allCandidates.push(item);
+    try {
+      const getRes = await fetch(`https://lrclib.net/api/get?${qs.toString()}`, {
+        credentials: 'omit',
+        headers: { 'User-Agent': LRCLIB_USER_AGENT },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (getRes.ok) {
+        const item = (await getRes.json()) as LrclibTrack;
+        if (item && (item.syncedLyrics || item.plainLyrics)) {
+          allCandidates.push(item);
+        }
       }
+    } catch {
+      // Continue to search fallback if /api/get times out
     }
   }
 
@@ -244,6 +310,7 @@ export async function fetchLrclibInExtension(params: {
 
   // 4. Multi-source synced LRC fallback (Kugou + NetEase Cloud Music over pure HTTPS)
   if (
+    !params.lrclibOnly &&
     !hasSyncedCloseMatch() &&
     (preferNative || nativeTitles.length > 0 || allCandidates.length === 0) &&
     (nativeTitles.length > 0 || secondaryQueries.length > 0)
@@ -329,7 +396,9 @@ export async function fetchLrclibInExtension(params: {
         for (const candidateQuery of queries.slice(0, 3)) {
           const [lrcFound, secFound] = await Promise.all([
             searchLrclibQuery(candidateQuery),
-            searchSecondarySyncedProviders([candidateQuery], params.duration),
+            params.lrclibOnly
+              ? Promise.resolve<LrclibTrack[]>([])
+              : searchSecondarySyncedProviders([candidateQuery], params.duration),
           ]);
           allCandidates.push(...lrcFound, ...secFound);
           if (hasSyncedCloseMatch()) {
@@ -426,7 +495,7 @@ export async function annotateBatchInExtension(params: {
     throw new Error(`Empty structured output from ${usedModel}.`);
   }
 
-  const parsed = JSON.parse(text) as BatchAnnotationResponse;
+  const parsed = parseGeminiJson<BatchAnnotationResponse>(text);
   const byOriginal = new Map<string, { pronunciation: string; translation: string }>();
   uniqueLines.forEach((u, idx) => {
     const m = parsed.lines?.[idx];
@@ -524,7 +593,7 @@ export async function annotateSingleLineInExtension(params: {
   if (!text) {
     throw new Error(`Empty line annotation from ${usedModel}.`);
   }
-  const parsed = JSON.parse(text) as SingleLineAnnotationResponse;
+  const parsed = parseGeminiJson<SingleLineAnnotationResponse>(text);
   return {
     ...parsed,
     pronunciation: ensureReliablePronunciation(params.line, parsed.pronunciation),
@@ -568,7 +637,7 @@ export async function lookupWordBreakdownInExtension(params: {
   if (!text) {
     throw new Error('Empty word breakdown response from Gemini.');
   }
-  const parsed = JSON.parse(text) as WordBreakdown;
+  const parsed = parseGeminiJson<WordBreakdown>(text);
   return {
     ...parsed,
     reading: ensureReliablePronunciation(params.word, parsed.reading),

@@ -8,7 +8,7 @@ import { formatTimestamp } from '../shared/lrcParser.ts';
 import type { AnnotatedLine, LiveDebugLogEntry, LiveSessionStatus } from '../shared/types.ts';
 import { transcribeLiveAudioChunk } from './apiClient.ts';
 
-export type LiveAudioInputSource = 'tab-audio' | 'media-element' | 'microphone';
+export type LiveAudioInputSource = 'tab-audio' | 'media-element';
 
 export interface LiveAudioBridgeCallbacks {
   onStatusChange: (status: LiveSessionStatus, error?: string, reconnectCount?: number) => void;
@@ -30,8 +30,8 @@ export interface LiveStartOptions {
 
 /**
  * Rolling vocal-focused multimodal audio bridge for Web Preview:
- * - Captures direct browser tab / player audio (YouTube, Spotify, etc. via getDisplayMedia),
- *   local HTMLMediaElement, or optional microphone.
+ * - Captures direct browser tab / player audio (YouTube, Spotify, etc. via getDisplayMedia)
+ *   or a local HTMLMediaElement (never microphone).
  * - Filters ONLY the analysis branch with vocal-presence EQ (140Hz HPF, +5dB @ 1.8kHz, 7.2kHz LPF).
  * - Buffers overlapping 5.5s WAV windows anchored to the real player clock and calls
  *   POST /api/live/transcribe-chunk for simultaneous transcription + pronunciation + translation.
@@ -199,18 +199,6 @@ export class LiveAudioBridge {
         `Connected tab audio: "${audioTracks[0].label || 'Browser Tab'}"`,
         `Sample rate ${this.audioCtx.sampleRate} Hz -> 16 kHz Vocal-EQ WAV`
       );
-    } else if (sourceType === 'microphone') {
-      this.captureStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          channelCount: 1,
-        },
-        video: false,
-      });
-      this.audioCtx = new AudioContext();
-      this.mediaSourceNode = this.audioCtx.createMediaStreamSource(this.captureStream);
-      this.emitLog('audio', 'success', 'Connected microphone input', `Sample rate ${this.audioCtx.sampleRate} Hz`);
     } else {
       if (!mediaElement) {
         throw new Error('No playable local audio element found.');

@@ -58,6 +58,7 @@ interface MediaStageProps {
   onTimeUpdate: (ms: number) => void;
   onLoadedMetadata: (durationMs: number) => void;
   onPlayingChange: (playing: boolean) => void;
+  onPlaybackRateChange?: (rate: number) => void;
   onEnded: () => void;
 }
 
@@ -91,6 +92,7 @@ export function MediaStage({
   onTimeUpdate,
   onLoadedMetadata,
   onPlayingChange,
+  onPlaybackRateChange,
   onEnded,
 }: MediaStageProps) {
   const stageBoundsRef = useRef<HTMLDivElement | null>(null);
@@ -157,6 +159,7 @@ export function MediaStage({
             onTimeUpdate={onTimeUpdate}
             onDurationChange={onLoadedMetadata}
             onPlayingChange={onPlayingChange}
+            onPlaybackRateChange={onPlaybackRateChange}
             onVideoChange={onYouTubeVideoChange}
           />
         ) : uploadedMedia?.isVideo ? (
@@ -167,6 +170,7 @@ export function MediaStage({
             playsInline
             onTimeUpdate={(e) => onTimeUpdate(e.currentTarget.currentTime * 1000)}
             onLoadedMetadata={(e) => onLoadedMetadata(e.currentTarget.duration * 1000)}
+            onRateChange={(e) => onPlaybackRateChange?.(e.currentTarget.playbackRate)}
             onEnded={onEnded}
             className="h-full w-full object-contain bg-black"
           />
@@ -199,6 +203,7 @@ export function MediaStage({
               muted={isMuted}
               onTimeUpdate={(e) => onTimeUpdate(e.currentTarget.currentTime * 1000)}
               onLoadedMetadata={(e) => onLoadedMetadata(e.currentTarget.duration * 1000)}
+              onRateChange={(e) => onPlaybackRateChange?.(e.currentTarget.playbackRate)}
               onEnded={onEnded}
             />
           </>

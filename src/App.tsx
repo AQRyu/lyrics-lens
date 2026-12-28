@@ -31,17 +31,21 @@ import {
 import { isStaleNonNativeCachedTrack } from './shared/lrcMatcher.ts';
 import {
   annotateLyricsBatchStream,
+  annotateSingleLiveLine,
   fetchYouTubeOembed,
   lookupLrclibTrack,
   lookupWordBreakdown,
   searchLrclib,
   transcribeYouTubeVideoStream,
 } from './services/apiClient.ts';
+import { buildBackupFilename } from './shared/backupStore.ts';
 import {
   clearAllCachedTracks,
   deleteCachedTrack,
+  exportLocalBackup,
   getCachedTrack,
   getSongDisplayLayers,
+  importLocalBackup,
   listCachedTracks,
   loadOverlayPreferences,
   saveCachedTrack,
@@ -80,6 +84,7 @@ export default function App() {
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
   const [durationMs, setDurationMs] = useState(172000);
   const [isMuted, setIsMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
 
   // Overlay preferences & visibility
   const [prefs, setPrefs] = useState<OverlayPreferences>(() => loadOverlayPreferences());
@@ -789,6 +794,7 @@ export default function App() {
           query: cleaned.query,
           rawTitle: resolvedTitle || videoId,
           videoId,
+          lrclibOnly: Boolean(prefs.lrclibOnly),
         });
 
         if (Array.isArray(trace)) {
@@ -1230,6 +1236,7 @@ export default function App() {
         query: cleaned.query,
         rawTitle: titleInput,
         videoId: activeYouTube?.videoId,
+        lrclibOnly: Boolean(prefs.lrclibOnly),
       });
 
       if (Array.isArray(trace)) {
@@ -1354,6 +1361,22 @@ export default function App() {
     });
   }, [activeYouTube]);
 
+  const handleSetPlaybackRate = useCallback(
+    (rate: number) => {
+      const clamped = Math.max(0.25, Math.min(2, Math.round(rate * 100) / 100));
+      setPlaybackRate(clamped);
+      if (activeYouTube) {
+        ytPlayerRef.current?.setPlaybackRate(clamped);
+        return;
+      }
+      const el = getActiveMediaElement();
+      if (el) {
+        el.playbackRate = clamped;
+      }
+    },
+    [activeYouTube, getActiveMediaElement]
+  );
+
   const handleStartLive = useCallback(async () => {
     setErrorMessage(null);
     setMode('live');
@@ -1383,13 +1406,18 @@ export default function App() {
   }, []);
 
   const handleSaveCustomTimings = useCallback(
-    (updatedLines: AnnotatedLine[]) => {
+    (
+      updatedLines: AnnotatedLine[],
+      options?: { resetOffset?: boolean; reason?: 'tap-sync' | 'edit' }
+    ) => {
       if (!activeTrack) return;
+      const shouldResetOffset = options?.resetOffset !== false;
+      const nextOffsetMs = shouldResetOffset ? 0 : prefs.offsetMs;
       const updatedTrack: AnnotatedTrack = {
         ...activeTrack,
         lines: updatedLines,
         isTimingEstimated: false,
-        offsetMs: 0,
+        offsetMs: nextOffsetMs,
         cachedAt: Date.now(),
       };
       setActiveTrack(updatedTrack);
@@ -1398,10 +1426,16 @@ export default function App() {
       );
       saveCachedTrack(updatedTrack);
       setCachedTracks(listCachedTracks());
-      handleUpdatePrefs({ offsetMs: 0 });
-      notify(`Saved custom Tap-to-Sync timings for "${updatedTrack.title}"`);
+      if (shouldResetOffset) {
+        handleUpdatePrefs({ offsetMs: 0 });
+      }
+      notify(
+        options?.reason === 'edit'
+          ? `Saved lyric edits for "${updatedTrack.title}"`
+          : `Saved custom Tap-to-Sync timings for "${updatedTrack.title}"`
+      );
     },
-    [activeTrack, handleUpdatePrefs, notify]
+    [activeTrack, prefs.offsetMs, handleUpdatePrefs, notify]
   );
 
   const handleLookupWord = useCallback(
@@ -1433,9 +1467,7 @@ export default function App() {
       artist:
         liveSource === 'tab-audio'
           ? 'Browser Tab Audio Capture'
-          : liveSource === 'microphone'
-            ? 'Microphone Capture'
-            : 'Local Player Capture',
+          : 'Local Player Capture',
       source: 'live',
       detectedLanguage: liveMeta.detectedLanguage,
       pronunciationSystem: liveMeta.pronunciationSystem,
@@ -1492,6 +1524,7 @@ export default function App() {
       track: liveVirtualTrack,
       lines: overlayLines,
       currentTimeMs,
+      playbackRate,
       interimText: mode === 'live' ? liveState.interimText : '',
       liveStatus: liveState.status,
       isLoading: mode === 'lrc' && (isAnnotating || isSearchingLrc || isLoadingYouTube),
@@ -1517,6 +1550,7 @@ export default function App() {
       liveVirtualTrack,
       overlayLines,
       currentTimeMs,
+      playbackRate,
       liveState.interimText,
       liveState.status,
       liveState.error,
@@ -1542,6 +1576,7 @@ export default function App() {
       onUpdatePrefs: handleUpdatePrefs,
       onTargetLanguageChange: handleTargetLanguageChange,
       onSeekToMs: mode === 'lrc' ? handleSeekToMs : undefined,
+      onSetPlaybackRate: handleSetPlaybackRate,
       onLoadCurrentSong:
         mode === 'lrc' && activeYouTube
           ? () =>
@@ -1576,13 +1611,33 @@ export default function App() {
       onManualSearchLrclib: async (query: string) => {
         const results = await searchLrclib(
           query,
-          durationMs > 0 ? Math.round(durationMs / 1000) : undefined
+          durationMs > 0 ? Math.round(durationMs / 1000) : undefined,
+          Boolean(prefs.lrclibOnly)
         );
         setLrcResults(results);
         return results;
       },
       onSaveCustomTimings: mode === 'lrc' ? handleSaveCustomTimings : undefined,
       onLookupWord: handleLookupWord,
+      onAnnotateLine: async ({
+        line,
+        previousLines,
+      }: {
+        line: string;
+        previousLines: string[];
+      }) => {
+        const res = await annotateSingleLiveLine({
+          line,
+          previousLines,
+          targetLanguage: prefs.targetLanguage,
+          model: prefs.modelPreference || 'auto',
+        });
+        return {
+          pronunciation: res.pronunciation ?? '',
+          translation: res.translation ?? '',
+        };
+      },
+      onToggleVisible: () => setOverlayVisible((v) => !v),
       onClearDebugLogs: clearDebugLogs,
       onStartLiveMode: () => void handleStartLive(),
       onTranscribeYouTubeVideo:
@@ -1603,6 +1658,7 @@ export default function App() {
       handleTargetLanguageChange,
       mode,
       handleSeekToMs,
+      handleSetPlaybackRate,
       activeYouTube,
       fetchLyricsForYouTubeSong,
       prefs.targetLanguage,
@@ -1725,6 +1781,7 @@ export default function App() {
                   if (Number.isFinite(dur) && dur > 0) setDurationMs(dur);
                 }}
                 onPlayingChange={(playing) => setIsPlaying(playing)}
+                onPlaybackRateChange={(rate) => setPlaybackRate(Math.round(rate * 100) / 100)}
                 onEnded={() => setIsPlaying(false)}
               />
             </div>
@@ -1750,6 +1807,10 @@ export default function App() {
                 autoFetchNewSongs={Boolean(prefs.autoFetchNewSongs)}
                 onAutoFetchNewSongsChange={(enabled) =>
                   handleUpdatePrefs({ autoFetchNewSongs: enabled })
+                }
+                lrclibOnly={Boolean(prefs.lrclibOnly)}
+                onLrclibOnlyChange={(enabled) =>
+                  handleUpdatePrefs({ lrclibOnly: enabled })
                 }
                 isSearchingLrc={isSearchingLrc}
                 isAnnotating={isAnnotating}
@@ -1823,6 +1884,33 @@ export default function App() {
               clearAllCachedTracks();
               setCachedTracks([]);
               notify('Cleared all cached annotations');
+            }}
+            onExportBackup={() => {
+              const payload = exportLocalBackup();
+              const blob = new Blob([JSON.stringify(payload, null, 2)], {
+                type: 'application/json;charset=utf-8',
+              });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = buildBackupFilename();
+              a.click();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+              notify(`Exported ${payload.tracks.length} saved song(s) and settings`);
+            }}
+            onImportBackup={(jsonText) => {
+              try {
+                const summary = importLocalBackup(jsonText);
+                setCachedTracks(listCachedTracks());
+                if (summary.prefsImported) {
+                  setPrefs(loadOverlayPreferences());
+                }
+                notify(
+                  `Imported ${summary.tracksImported} song(s)${summary.prefsImported ? ' and settings' : ''}`
+                );
+              } catch (err) {
+                notify(err instanceof Error ? err.message : 'Invalid backup file');
+              }
             }}
             onNotify={notify}
           />

@@ -5,6 +5,13 @@ import {
   type TrackDisplayLayers,
 } from '../src/shared/types.ts';
 import { buildCacheKey } from '../src/shared/lrcParser.ts';
+import {
+  createBackupPayload,
+  mergeOverlayPreferences,
+  parseBackupPayload,
+  type BackupImportSummary,
+  type LyricLensBackupPayload,
+} from '../src/shared/backupStore.ts';
 
 const API_KEY_STORAGE_KEY = 'lyriclens_gemini_api_key';
 const PREFS_STORAGE_KEY = 'lyriclens_overlay_prefs';
@@ -19,6 +26,10 @@ export async function getExtensionApiKey(): Promise<string> {
 
 export async function setExtensionApiKey(apiKey: string): Promise<void> {
   await chrome.storage.local.set({ [API_KEY_STORAGE_KEY]: apiKey.trim() });
+}
+
+export async function clearExtensionApiKey(): Promise<void> {
+  await chrome.storage.local.remove(API_KEY_STORAGE_KEY);
 }
 
 export async function getExtensionOverlayPrefs(): Promise<OverlayPreferences> {
@@ -48,6 +59,7 @@ export async function saveExtensionOverlayPrefs(
 }
 
 const CACHE_INDEX_STORAGE_KEY = 'lyriclens_track_cache_index';
+export const MAX_EXTENSION_CACHED_TRACKS = 200;
 
 export async function getCachedExtensionTrack(
   videoId: string,
@@ -63,11 +75,52 @@ export async function saveCachedExtensionTrack(track: AnnotatedTrack): Promise<v
   const existingIdx = Array.isArray(idxRes[CACHE_INDEX_STORAGE_KEY])
     ? (idxRes[CACHE_INDEX_STORAGE_KEY] as string[])
     : [];
-  const nextIdx = Array.from(new Set([track.cacheKey, ...existingIdx])).slice(0, 200);
+  const deduped = Array.from(new Set([track.cacheKey, ...existingIdx]));
+  const nextIdx = deduped.slice(0, MAX_EXTENSION_CACHED_TRACKS);
+  const evicted = deduped.slice(MAX_EXTENSION_CACHED_TRACKS);
+
   await chrome.storage.local.set({
     [track.cacheKey]: track,
     [CACHE_INDEX_STORAGE_KEY]: nextIdx,
   });
+
+  if (evicted.length > 0) {
+    await chrome.storage.local.remove(evicted).catch(() => {});
+  }
+}
+
+export async function getExtensionStorageStats(): Promise<{
+  savedTracks: number;
+  maxTracks: number;
+  bytesInUse: number;
+}> {
+  const idxRes = await chrome.storage.local.get(CACHE_INDEX_STORAGE_KEY);
+  const keys = Array.isArray(idxRes[CACHE_INDEX_STORAGE_KEY])
+    ? (idxRes[CACHE_INDEX_STORAGE_KEY] as string[])
+    : [];
+  let bytesInUse = 0;
+  try {
+    if (typeof chrome.storage.local.getBytesInUse === 'function') {
+      bytesInUse = await chrome.storage.local.getBytesInUse(null);
+    }
+  } catch {
+    // Fallback if getBytesInUse is unavailable
+  }
+  return {
+    savedTracks: keys.length,
+    maxTracks: MAX_EXTENSION_CACHED_TRACKS,
+    bytesInUse,
+  };
+}
+
+export async function clearAllExtensionLyricsData(): Promise<{ removedTracks: number }> {
+  const idxRes = await chrome.storage.local.get(CACHE_INDEX_STORAGE_KEY);
+  const keys = Array.isArray(idxRes[CACHE_INDEX_STORAGE_KEY])
+    ? (idxRes[CACHE_INDEX_STORAGE_KEY] as string[])
+    : [];
+  const toRemove = [...keys, CACHE_INDEX_STORAGE_KEY, SONG_LAYERS_STORAGE_KEY];
+  await chrome.storage.local.remove(toRemove);
+  return { removedTracks: keys.length };
 }
 
 export async function updateCachedExtensionTrackOffset(
@@ -127,3 +180,90 @@ export async function saveExtensionSongDisplayLayers(
     }
   }
 }
+
+export async function exportExtensionBackup(): Promise<LyricLensBackupPayload> {
+  const [prefs, idxRes, layersRes] = await Promise.all([
+    getExtensionOverlayPrefs(),
+    chrome.storage.local.get(CACHE_INDEX_STORAGE_KEY),
+    chrome.storage.local.get(SONG_LAYERS_STORAGE_KEY),
+  ]);
+  const keys = Array.isArray(idxRes[CACHE_INDEX_STORAGE_KEY])
+    ? (idxRes[CACHE_INDEX_STORAGE_KEY] as string[])
+    : [];
+  const tracksMap = keys.length > 0 ? await chrome.storage.local.get(keys) : {};
+  const tracks: AnnotatedTrack[] = [];
+  for (const key of keys) {
+    const item = tracksMap[key] as AnnotatedTrack | undefined;
+    if (item && typeof item === 'object' && item.videoId) {
+      tracks.push(item);
+    }
+  }
+  const songDisplayLayers =
+    (layersRes[SONG_LAYERS_STORAGE_KEY] as StoredExtSongLayersMap | undefined) ?? {};
+  return createBackupPayload({
+    prefs,
+    songDisplayLayers,
+    tracks: tracks.sort((a, b) => (b.cachedAt || 0) - (a.cachedAt || 0)),
+  });
+}
+
+export async function importExtensionBackup(jsonText: string): Promise<BackupImportSummary> {
+  const parsed = parseBackupPayload(jsonText);
+  const [currentPrefs, idxRes, layersRes] = await Promise.all([
+    getExtensionOverlayPrefs(),
+    chrome.storage.local.get(CACHE_INDEX_STORAGE_KEY),
+    chrome.storage.local.get(SONG_LAYERS_STORAGE_KEY),
+  ]);
+
+  const toWrite: Record<string, unknown> = {};
+  const existingKeys = Array.isArray(idxRes[CACHE_INDEX_STORAGE_KEY])
+    ? (idxRes[CACHE_INDEX_STORAGE_KEY] as string[])
+    : [];
+  const nextKeys = [...existingKeys];
+
+  for (const track of parsed.tracks) {
+    toWrite[track.cacheKey] = track;
+    nextKeys.unshift(track.cacheKey);
+  }
+  const evictedKeys: string[] = [];
+  if (parsed.tracks.length > 0) {
+    const deduped = Array.from(new Set(nextKeys));
+    const kept = deduped.slice(0, MAX_EXTENSION_CACHED_TRACKS);
+    evictedKeys.push(...deduped.slice(MAX_EXTENSION_CACHED_TRACKS));
+    toWrite[CACHE_INDEX_STORAGE_KEY] = kept;
+  }
+
+  const existingLayers =
+    (layersRes[SONG_LAYERS_STORAGE_KEY] as StoredExtSongLayersMap | undefined) ?? {};
+  const importedLayerKeys = Object.keys(parsed.songDisplayLayers);
+  if (importedLayerKeys.length > 0) {
+    const mergedLayers: StoredExtSongLayersMap = {
+      ...existingLayers,
+      ...parsed.songDisplayLayers,
+    };
+    const trimmedLayers = Object.fromEntries(
+      Object.entries(mergedLayers)
+        .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+        .slice(0, 400)
+    );
+    toWrite[SONG_LAYERS_STORAGE_KEY] = trimmedLayers;
+  }
+
+  if (parsed.prefs) {
+    toWrite[PREFS_STORAGE_KEY] = mergeOverlayPreferences(currentPrefs, parsed.prefs);
+  }
+
+  if (Object.keys(toWrite).length > 0) {
+    await chrome.storage.local.set(toWrite);
+  }
+  if (evictedKeys.length > 0) {
+    await chrome.storage.local.remove(evictedKeys).catch(() => {});
+  }
+
+  return {
+    tracksImported: parsed.tracks.length,
+    songLayersImported: importedLayerKeys.length,
+    prefsImported: Boolean(parsed.prefs),
+  };
+}
+

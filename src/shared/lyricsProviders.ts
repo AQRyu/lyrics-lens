@@ -63,6 +63,7 @@ export async function searchKugouSyncedLyrics(
       trimmed
     )}&page=1&pagesize=8`;
     const searchRes = await fetch(searchUrl, {
+      credentials: 'omit',
       signal: AbortSignal.timeout(4500),
     });
     if (!searchRes.ok) return [];
@@ -97,7 +98,10 @@ export async function searchKugouSyncedLyrics(
           )}&duration=${Math.round((song.duration || 180) * 1000)}&hash=${encodeURIComponent(
             song.hash || ''
           )}`;
-          const krcRes = await fetch(krcUrl, { signal: AbortSignal.timeout(4000) });
+          const krcRes = await fetch(krcUrl, {
+            credentials: 'omit',
+            signal: AbortSignal.timeout(4000),
+          });
           if (!krcRes.ok) return null;
           const krcJson = (await krcRes.json()) as {
             candidates?: Array<{ id?: string; accesskey?: string; duration?: number }>;
@@ -108,7 +112,10 @@ export async function searchKugouSyncedLyrics(
           const dlUrl = `https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(
             cand.id
           )}&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=lrc&charset=utf8`;
-          const dlRes = await fetch(dlUrl, { signal: AbortSignal.timeout(4000) });
+          const dlRes = await fetch(dlUrl, {
+            credentials: 'omit',
+            signal: AbortSignal.timeout(4000),
+          });
           if (!dlRes.ok) return null;
           const dlJson = (await dlRes.json()) as { content?: string };
           if (!dlJson?.content) return null;
@@ -160,6 +167,7 @@ export async function searchNeteaseSyncedLyrics(
       trimmed
     )}&type=1&limit=8&offset=0`;
     const searchRes = await fetch(searchUrl, {
+      credentials: 'omit',
       headers: {
         Referer: 'https://music.163.com/',
         'User-Agent':
@@ -197,6 +205,7 @@ export async function searchNeteaseSyncedLyrics(
         try {
           const lyricUrl = `https://music.163.com/api/song/lyric?id=${song.id}&lv=1&kv=1&tv=-1`;
           const lyricRes = await fetch(lyricUrl, {
+            credentials: 'omit',
             headers: {
               Referer: 'https://music.163.com/',
               'User-Agent':

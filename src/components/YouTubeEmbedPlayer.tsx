@@ -5,6 +5,7 @@ export interface YouTubePlayerHandle {
   pause: () => void;
   seekToMs: (ms: number) => void;
   setMuted: (muted: boolean) => void;
+  setPlaybackRate: (rate: number) => void;
 }
 
 interface YouTubeEmbedPlayerProps {
@@ -14,6 +15,7 @@ interface YouTubeEmbedPlayerProps {
   onTimeUpdate: (ms: number) => void;
   onDurationChange: (durationMs: number) => void;
   onPlayingChange: (playing: boolean) => void;
+  onPlaybackRateChange?: (rate: number) => void;
   onVideoChange?: (info: { videoId: string; title: string; author: string }) => void;
 }
 
@@ -23,6 +25,8 @@ interface YTPlayerInstance {
   seekTo: (seconds: number, allowSeekAhead: boolean) => void;
   mute: () => void;
   unMute: () => void;
+  setPlaybackRate?: (suggestedRate: number) => void;
+  getPlaybackRate?: () => number;
   getCurrentTime: () => number;
   getDuration: () => number;
   getPlayerState: () => number;
@@ -36,6 +40,7 @@ declare global {
       Player: new (
         element: HTMLElement | string,
         options: {
+          host?: string;
           videoId: string;
           width?: string | number;
           height?: string | number;
@@ -43,6 +48,7 @@ declare global {
           events?: {
             onReady?: (event: { target: YTPlayerInstance }) => void;
             onStateChange?: (event: { data: number; target: YTPlayerInstance }) => void;
+            onPlaybackRateChange?: (event: { data: number; target: YTPlayerInstance }) => void;
           };
         }
       ) => YTPlayerInstance;
@@ -83,7 +89,16 @@ function loadYouTubeIframeApi(): Promise<void> {
 
 export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPlayerProps>(
   function YouTubeEmbedPlayer(
-    { videoId, playlistId, loadKey, onTimeUpdate, onDurationChange, onPlayingChange, onVideoChange },
+    {
+      videoId,
+      playlistId,
+      loadKey,
+      onTimeUpdate,
+      onDurationChange,
+      onPlayingChange,
+      onPlaybackRateChange,
+      onVideoChange,
+    },
     ref
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
@@ -95,12 +110,14 @@ export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPl
       onTimeUpdate,
       onDurationChange,
       onPlayingChange,
+      onPlaybackRateChange,
       onVideoChange,
     });
     callbacksRef.current = {
       onTimeUpdate,
       onDurationChange,
       onPlayingChange,
+      onPlaybackRateChange,
       onVideoChange,
     };
 
@@ -114,6 +131,11 @@ export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPl
       setMuted: (muted: boolean) => {
         if (muted) playerRef.current?.mute();
         else playerRef.current?.unMute();
+      },
+      setPlaybackRate: (rate: number) => {
+        const clamped = Math.max(0.25, Math.min(2, rate));
+        playerRef.current?.setPlaybackRate?.(clamped);
+        callbacksRef.current.onPlaybackRateChange?.(clamped);
       },
     }));
 
@@ -168,6 +190,7 @@ export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPl
         }
 
         const player = new window.YT.Player(target, {
+          host: 'https://www.youtube-nocookie.com',
           videoId: startVideoId,
           width: '100%',
           height: '100%',
@@ -179,6 +202,11 @@ export const YouTubeEmbedPlayer = forwardRef<YouTubePlayerHandle, YouTubeEmbedPl
                 callbacksRef.current.onDurationChange(dur * 1000);
               }
               inspectActiveVideo(e.target);
+            },
+            onPlaybackRateChange: (e) => {
+              if (Number.isFinite(e.data) && e.data > 0) {
+                callbacksRef.current.onPlaybackRateChange?.(e.data);
+              }
             },
             onStateChange: (e) => {
               inspectActiveVideo(e.target);

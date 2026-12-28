@@ -1,4 +1,5 @@
-import { Copy, Download, Play, Trash2 } from 'lucide-react';
+import { useRef } from 'react';
+import { Copy, Download, Play, Trash2, Upload } from 'lucide-react';
 import type { AnnotatedLine, AnnotatedTrack } from '../shared/types.ts';
 import {
   exportTranscript,
@@ -14,6 +15,8 @@ interface TranscriptCacheViewProps {
   onLoadCachedTrack: (track: AnnotatedTrack) => void;
   onDeleteCachedTrack: (cacheKey: string) => void;
   onClearAllCache: () => void;
+  onExportBackup: () => void;
+  onImportBackup: (jsonText: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -25,8 +28,11 @@ export function TranscriptCacheView({
   onLoadCachedTrack,
   onDeleteCachedTrack,
   onClearAllCache,
+  onExportBackup,
+  onImportBackup,
   onNotify,
 }: TranscriptCacheViewProps) {
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
   const handleCopy = async (format: ExportFormat) => {
     if (lines.length === 0) return;
     const text = exportTranscript(activeTrack, lines, format);
@@ -154,16 +160,50 @@ export function TranscriptCacheView({
               ({cachedTracks.length} cached)
             </p>
           </div>
-          {cachedTracks.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onClearAllCache}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 text-xs font-medium text-red-200 transition-colors hover:bg-red-500/20 whitespace-nowrap"
+              onClick={onExportBackup}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.09] whitespace-nowrap"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear All Cache
+              <Download className="h-3.5 w-3.5" />
+              Export JSON Backup
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => {
+                if (backupInputRef.current) {
+                  backupInputRef.current.value = '';
+                  backupInputRef.current.click();
+                }
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.09] whitespace-nowrap"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Import JSON Backup
+            </button>
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                void file.text().then((text) => onImportBackup(text));
+              }}
+            />
+            {cachedTracks.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearAllCache}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 text-xs font-medium text-red-200 transition-colors hover:bg-red-500/20 whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear All Cache
+              </button>
+            )}
+          </div>
         </div>
 
         {cachedTracks.length === 0 ? (

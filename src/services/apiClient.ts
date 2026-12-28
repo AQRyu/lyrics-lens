@@ -14,14 +14,35 @@ export interface YouTubeOembedMeta {
   thumbnailUrl: string;
 }
 
+async function readJsonSafe<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError: string
+): Promise<T> {
+  const text = await res.text();
+  if (!text) {
+    if (!res.ok) throw new Error(`${fallbackError} (${res.status})`);
+    return {} as T;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`${fallbackError} (server returned HTTP ${res.status})`);
+  }
+  if (!res.ok) {
+    const errMsg =
+      parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+        ? (parsed as { error: string }).error
+        : `${fallbackError} (${res.status})`;
+    throw new Error(errMsg);
+  }
+  return parsed as T;
+}
+
 export async function fetchYouTubeOembed(urlOrId: string): Promise<YouTubeOembedMeta> {
   const qs = new URLSearchParams({ url: urlOrId });
   const res = await fetch(`/api/youtube/oembed?${qs.toString()}`);
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `Failed to load YouTube video (${res.status})`);
-  }
-  return data;
+  return readJsonSafe<YouTubeOembedMeta>(res, 'Failed to load YouTube video');
 }
 
 export async function lookupLrclibTrack(params: {
@@ -31,6 +52,7 @@ export async function lookupLrclibTrack(params: {
   query?: string;
   rawTitle?: string;
   videoId?: string;
+  lrclibOnly?: boolean;
 }): Promise<{
   match: LrclibTrack | null;
   candidates: LrclibTrack[];
@@ -47,23 +69,22 @@ export async function lookupLrclibTrack(params: {
   if (params.query) qs.set('q', params.query);
   if (params.rawTitle) qs.set('raw_title', params.rawTitle);
   if (params.videoId) qs.set('video_id', params.videoId);
+  if (params.lrclibOnly) qs.set('lrclib_only', '1');
 
   const res = await fetch(`/api/lrclib/lookup?${qs.toString()}`);
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `LRCLIB lookup failed (${res.status})`);
-  }
-  return data;
+  return readJsonSafe(res, 'LRCLIB lookup failed');
 }
 
-export async function searchLrclib(query: string, duration?: number): Promise<LrclibTrack[]> {
+export async function searchLrclib(
+  query: string,
+  duration?: number,
+  lrclibOnly?: boolean
+): Promise<LrclibTrack[]> {
   const qs = new URLSearchParams({ q: query });
   if (duration && duration > 0) qs.set('duration', String(Math.round(duration)));
+  if (lrclibOnly) qs.set('lrclib_only', '1');
   const res = await fetch(`/api/lrclib/search?${qs.toString()}`);
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `LRCLIB search failed (${res.status})`);
-  }
+  const data = await readJsonSafe<{ results?: LrclibTrack[] }>(res, 'LRCLIB search failed');
   return data.results ?? [];
 }
 
@@ -82,11 +103,7 @@ export async function annotateLyricsBatch(params: {
     body: JSON.stringify(body),
     signal,
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `Batch annotation failed (${res.status})`);
-  }
-  return data;
+  return readJsonSafe<BatchAnnotationResponse>(res, 'Batch annotation failed');
 }
 
 export async function annotateLyricsBatchStream(params: {
@@ -179,11 +196,7 @@ export async function annotateSingleLiveLine(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `Line annotation failed (${res.status})`);
-  }
-  return data;
+  return readJsonSafe<SingleLineAnnotationResponse>(res, 'Line annotation failed');
 }
 
 export async function lookupWordBreakdown(params: {
@@ -206,11 +219,7 @@ export async function lookupWordBreakdown(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `Word lookup failed (${res.status})`);
-  }
-  return data;
+  return readJsonSafe(res, 'Word lookup failed');
 }
 
 export async function transcribeLiveAudioChunk(params: {
@@ -237,11 +246,7 @@ export async function transcribeLiveAudioChunk(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `Live audio transcription failed (${res.status})`);
-  }
-  return data;
+  return readJsonSafe(res, 'Live audio transcription failed');
 }
 
 export async function transcribeYouTubeVideoStream(params: {

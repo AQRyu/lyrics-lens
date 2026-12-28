@@ -40,6 +40,7 @@ import {
   isCantoneseLanguageHint,
 } from './src/shared/localPronunciation.ts';
 import { searchSecondarySyncedProviders } from './src/shared/lyricsProviders.ts';
+import { maskSecretText } from './src/shared/secretMask.ts';
 import type { LrcLine, LrclibTrack } from './src/shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -148,8 +149,20 @@ async function runWithModelFallback<T>(params: {
   throw lastError;
 }
 
+function sanitizeClientErrorMessage(raw: string): string {
+  return maskSecretText(raw, [process.env.GEMINI_API_KEY], 320);
+}
+
+function sanitizeShortText(value: unknown, maxLen: number, fallback = ''): string {
+  const cleaned = String(value ?? '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
 function formatGeminiError(err: unknown): { status: number; message: string } {
-  const rawMessage = err instanceof Error ? err.message : String(err);
+  const rawMessage = sanitizeClientErrorMessage(err instanceof Error ? err.message : String(err));
   if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
     return {
       status: 403,
@@ -172,10 +185,76 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   };
 }
 
+const RESOLVED_TITLE_CACHE_MAX = 300;
+const RESOLVED_TITLE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const resolvedTitleCache = new Map<
   string,
-  { originalTitle: string; originalArtist: string; searchQueries: string[] }
+  {
+    originalTitle: string;
+    originalArtist: string;
+    searchQueries: string[];
+    cachedAt: number;
+  }
 >();
+
+function getCachedResolvedTitle(key: string) {
+  const entry = resolvedTitleCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > RESOLVED_TITLE_CACHE_TTL_MS) {
+    resolvedTitleCache.delete(key);
+    return null;
+  }
+  // Refresh insertion order for LRU eviction
+  resolvedTitleCache.delete(key);
+  resolvedTitleCache.set(key, entry);
+  return entry;
+}
+
+function setCachedResolvedTitle(
+  key: string,
+  value: { originalTitle: string; originalArtist: string; searchQueries: string[] }
+) {
+  if (resolvedTitleCache.size >= RESOLVED_TITLE_CACHE_MAX) {
+    const oldestKey = resolvedTitleCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      resolvedTitleCache.delete(oldestKey);
+    }
+  }
+  resolvedTitleCache.set(key, { ...value, cachedAt: Date.now() });
+}
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+function createRateLimiter(options: { windowMs: number; max: number }) {
+  const buckets = new Map<string, RateBucket>();
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    let bucket = buckets.get(key);
+    if (!bucket || now >= bucket.resetAt) {
+      if (buckets.size > 2000) {
+        for (const [k, b] of buckets.entries()) {
+          if (now >= b.resetAt) buckets.delete(k);
+        }
+      }
+      bucket = { count: 0, resetAt: now + options.windowMs };
+      buckets.set(key, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfterSec}s before trying again.`,
+      });
+      return;
+    }
+    next();
+  };
+}
 
 /**
  * Extracts native-script (Chinese / Japanese / Korean) song title candidates from a YouTube video's
@@ -229,9 +308,10 @@ async function resolveLocalizedTitleWithGemini(rawTitle: string): Promise<{
   originalArtist: string;
   searchQueries: string[];
 } | null> {
-  const key = rawTitle.trim().toLowerCase();
-  if (resolvedTitleCache.has(key)) {
-    return resolvedTitleCache.get(key)!;
+  const key = rawTitle.trim().toLowerCase().slice(0, 300);
+  const cached = getCachedResolvedTitle(key);
+  if (cached) {
+    return cached;
   }
   if (!process.env.GEMINI_API_KEY?.trim()) return null;
   try {
@@ -240,7 +320,7 @@ async function resolveLocalizedTitleWithGemini(rawTitle: string): Promise<{
       execute: (spec) =>
         ai.interactions.create({
           model: spec.id,
-          input: `Identify the original song title, artist, and best LRCLIB search queries for this video title:\n${rawTitle}`,
+          input: `Identify the original song title, artist, and best LRCLIB search queries for this video title:\n${rawTitle.slice(0, 500)}`,
           system_instruction: TITLE_RESOLUTION_SYSTEM_INSTRUCTION,
           generation_config: { thinking_level: spec.thinkingLevel },
           response_format: {
@@ -258,7 +338,7 @@ async function resolveLocalizedTitleWithGemini(rawTitle: string): Promise<{
       originalArtist: string;
       searchQueries: string[];
     };
-    resolvedTitleCache.set(key, parsed);
+    setCachedResolvedTitle(key, parsed);
     return parsed;
   } catch {
     return null;
@@ -266,27 +346,75 @@ async function resolveLocalizedTitleWithGemini(rawTitle: string): Promise<{
 }
 
 async function queryLrclibSearch(q: string): Promise<LrclibTrack[]> {
-  const trimmed = q.trim();
+  const trimmed = sanitizeShortText(q, 220);
   if (!trimmed) return [];
-  const searchRes = await fetch(
-    `https://lrclib.net/api/search?${new URLSearchParams({ q: trimmed }).toString()}`,
-    { headers: { 'User-Agent': LRCLIB_USER_AGENT } }
-  );
-  if (!searchRes.ok) return [];
-  const list = (await searchRes.json()) as LrclibTrack[];
-  if (!Array.isArray(list)) return [];
-  return list.filter((c) => Boolean(c.syncedLyrics || c.plainLyrics));
+  try {
+    const searchRes = await fetch(
+      `https://lrclib.net/api/search?${new URLSearchParams({ q: trimmed }).toString()}`,
+      {
+        headers: { 'User-Agent': LRCLIB_USER_AGENT },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    if (!searchRes.ok) return [];
+    const list = (await searchRes.json()) as LrclibTrack[];
+    if (!Array.isArray(list)) return [];
+    return list.filter((c) => Boolean(c.syncedLyrics || c.plainLyrics));
+  } catch {
+    return [];
+  }
 }
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
+
+  const lookupLimiter = createRateLimiter({ windowMs: 60_000, max: 120 });
+  const aiLimiter = createRateLimiter({ windowMs: 60_000, max: 60 });
+  const serverStartedAt = Date.now();
+  let requestSeq = 0;
+
+  // Lightweight structured request logging for /api/* routes
+  app.use('/api', (req, res, next) => {
+    const reqId = `req-${++requestSeq}`;
+    const started = Date.now();
+    res.setHeader('X-Request-Id', reqId);
+    res.on('finish', () => {
+      if (req.path === '/health') return;
+      const entry = {
+        ts: new Date().toISOString(),
+        reqId,
+        method: req.method,
+        path: `/api${req.path}`,
+        status: res.statusCode,
+        durationMs: Date.now() - started,
+      };
+      if (res.statusCode >= 500) {
+        console.error(JSON.stringify(entry));
+      } else {
+        console.info(JSON.stringify(entry));
+      }
+    });
+    next();
+  });
+
+  app.use(['/api/youtube/oembed', '/api/lrclib'], lookupLimiter);
+  app.use(['/api/annotate', '/api/lookup', '/api/live', '/api/youtube/transcribe-stream'], aiLimiter);
 
   // Health check
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      uptimeSec: Math.round((Date.now() - serverStartedAt) / 1000),
+      titleCacheSize: resolvedTitleCache.size,
       models: {
         annotation: ANNOTATION_MODEL,
         annotationPool: ANNOTATION_MODELS.map((m) => m.id),
@@ -307,7 +435,8 @@ async function startServer() {
     try {
       const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
       const oembedRes = await fetch(
-        `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
+        { signal: AbortSignal.timeout(7000) }
       );
       if (!oembedRes.ok) {
         res.status(oembedRes.status).json({ error: 'Could not fetch YouTube video metadata.' });
@@ -327,19 +456,25 @@ async function startServer() {
       });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to fetch YouTube metadata.',
+        error: sanitizeClientErrorMessage(
+          err instanceof Error ? err.message : 'Failed to fetch YouTube metadata.'
+        ),
       });
     }
   });
 
   // LRCLIB precise lookup (/api/get) with /api/search + YouTube description + duration & native-script ranking
   app.get('/api/lrclib/lookup', async (req, res) => {
-    const trackName = String(req.query.track_name ?? '').trim();
-    const artistName = String(req.query.artist_name ?? '').trim();
+    const trackName = sanitizeShortText(req.query.track_name, 200);
+    const artistName = sanitizeShortText(req.query.artist_name, 200);
     let durationSec = req.query.duration ? Number(req.query.duration) : undefined;
-    const queryFallback = String(req.query.q ?? '').trim();
-    const rawTitle = String(req.query.raw_title ?? '').trim() || queryFallback || trackName;
-    const videoId = String(req.query.video_id ?? '').trim();
+    if (durationSec !== undefined && (!Number.isFinite(durationSec) || durationSec <= 0 || durationSec > 86400)) {
+      durationSec = undefined;
+    }
+    const queryFallback = sanitizeShortText(req.query.q, 240);
+    const rawTitle = sanitizeShortText(req.query.raw_title, 280) || queryFallback || trackName;
+    const videoId = sanitizeShortText(req.query.video_id, 32);
+    const lrclibOnly = req.query.lrclib_only === '1' || req.query.lrclib_only === 'true';
 
     if (!trackName && !queryFallback) {
       res.status(400).json({ error: 'Provide track_name or q query parameter.' });
@@ -420,14 +555,19 @@ async function startServer() {
           getParams.set('duration', String(Math.round(durationSec)));
         }
 
-        const getRes = await fetch(`https://lrclib.net/api/get?${getParams.toString()}`, {
-          headers: { 'User-Agent': LRCLIB_USER_AGENT },
-        });
-        if (getRes.ok) {
-          const item = (await getRes.json()) as LrclibTrack;
-          if (item && (item.syncedLyrics || item.plainLyrics)) {
-            allCandidates.push(item);
+        try {
+          const getRes = await fetch(`https://lrclib.net/api/get?${getParams.toString()}`, {
+            headers: { 'User-Agent': LRCLIB_USER_AGENT },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (getRes.ok) {
+            const item = (await getRes.json()) as LrclibTrack;
+            if (item && (item.syncedLyrics || item.plainLyrics)) {
+              allCandidates.push(item);
+            }
           }
+        } catch {
+          // Continue to search fallback if /api/get times out
         }
       }
 
@@ -501,6 +641,7 @@ async function startServer() {
       // 4. Multi-source synced LRC fallback (Kugou + NetEase Cloud Music over HTTPS)
       //    Only query CJK-centric providers when the video expects Asian script OR LRCLIB found zero results.
       if (
+        !lrclibOnly &&
         !hasNativeSyncedYet() &&
         (preferNative || nativeTitles.length > 0 || allCandidates.length === 0) &&
         (nativeTitles.length > 0 || secondaryQueries.length > 0)
@@ -564,7 +705,9 @@ async function startServer() {
           for (const q of queries.slice(0, 3)) {
             const [lrcFound, secFound] = await Promise.all([
               queryLrclibSearch(q),
-              searchSecondarySyncedProviders([q], durationSec),
+              lrclibOnly
+                ? Promise.resolve<LrclibTrack[]>([])
+                : searchSecondarySyncedProviders([q], durationSec),
             ]);
             allCandidates.push(...lrcFound, ...secFound);
             if (hasNativeSyncedYet()) {
@@ -612,25 +755,33 @@ async function startServer() {
       });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to reach lyrics providers.',
+        error: sanitizeClientErrorMessage(
+          err instanceof Error ? err.message : 'Failed to reach lyrics providers.'
+        ),
       });
     }
   });
 
-  // Broad multi-provider manual search endpoint (LRCLIB + Kugou + NetEase)
+  // Broad multi-provider manual search endpoint (LRCLIB + optional Kugou + NetEase)
   app.get('/api/lrclib/search', async (req, res) => {
-    const q = String(req.query.q ?? '').trim();
+    const q = sanitizeShortText(req.query.q, 220);
     const durationSec = req.query.duration ? Number(req.query.duration) : undefined;
+    const lrclibOnly = req.query.lrclib_only === '1' || req.query.lrclib_only === 'true';
     if (!q) {
       res.status(400).json({ error: 'Search query q is required.' });
       return;
     }
 
     try {
-      const validDuration = durationSec && Number.isFinite(durationSec) ? durationSec : undefined;
+      const validDuration =
+        durationSec && Number.isFinite(durationSec) && durationSec > 0 && durationSec <= 86400
+          ? durationSec
+          : undefined;
       const [lrclibList, secondaryList] = await Promise.all([
         queryLrclibSearch(q),
-        searchSecondarySyncedProviders([q], validDuration),
+        lrclibOnly
+          ? Promise.resolve<LrclibTrack[]>([])
+          : searchSecondarySyncedProviders([q], validDuration),
       ]);
       const ranked = rankLrclibCandidates([...lrclibList, ...secondaryList], {
         rawTitle: q,
@@ -640,7 +791,9 @@ async function startServer() {
       res.json({ results: ranked.candidates.slice(0, 18) });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to search lyrics providers.',
+        error: sanitizeClientErrorMessage(
+          err instanceof Error ? err.message : 'Failed to search lyrics providers.'
+        ),
       });
     }
   });
@@ -648,8 +801,8 @@ async function startServer() {
   // Helper: deduplicate repeated chorus lines before sending to Gemini, then map back to all timestamps
   function deduplicateLrcLines(lines: LrcLine[]) {
     const safeLines = lines.slice(0, 220).map((l) => ({
-      startTimeMs: Math.max(0, Math.round(Number(l.startTimeMs) || 0)),
-      original: String(l.original ?? '').trim(),
+      startTimeMs: Math.max(0, Math.round(Number(l?.startTimeMs) || 0)),
+      original: sanitizeShortText(l?.original, 400),
     }));
     const seen = new Map<string, { startTimeMs: number; original: string }>();
     for (const item of safeLines) {
@@ -765,19 +918,24 @@ async function startServer() {
 
     try {
       getApiKey();
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
       const {
         lines,
-        targetLanguage = 'English',
-        trackTitle,
-        artist,
-        model = 'auto',
-      } = req.body as {
+        targetLanguage: rawTargetLanguage = 'English',
+        trackTitle: rawTrackTitle,
+        artist: rawArtist,
+        model: rawModel = 'auto',
+      } = body as {
         lines?: LrcLine[];
         targetLanguage?: string;
         trackTitle?: string;
         artist?: string;
         model?: string;
       };
+      const targetLanguage = sanitizeShortText(rawTargetLanguage, 40, 'English');
+      const trackTitle = sanitizeShortText(rawTrackTitle, 200);
+      const artist = sanitizeShortText(rawArtist, 200);
+      const model = sanitizeShortText(rawModel, 80, 'auto');
 
       if (!Array.isArray(lines) || lines.length === 0) {
         writeEvent('error', { error: 'lines must be a non-empty array of LrcLine objects.' });
@@ -856,19 +1014,24 @@ async function startServer() {
   app.post('/api/annotate/batch', async (req, res) => {
     try {
       getApiKey();
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
       const {
         lines,
-        targetLanguage = 'English',
-        trackTitle,
-        artist,
-        model = 'auto',
-      } = req.body as {
+        targetLanguage: rawTargetLanguage = 'English',
+        trackTitle: rawTrackTitle,
+        artist: rawArtist,
+        model: rawModel = 'auto',
+      } = body as {
         lines?: LrcLine[];
         targetLanguage?: string;
         trackTitle?: string;
         artist?: string;
         model?: string;
       };
+      const targetLanguage = sanitizeShortText(rawTargetLanguage, 40, 'English');
+      const trackTitle = sanitizeShortText(rawTrackTitle, 200);
+      const artist = sanitizeShortText(rawArtist, 200);
+      const model = sanitizeShortText(rawModel, 80, 'auto');
 
       if (!Array.isArray(lines) || lines.length === 0) {
         res.status(400).json({ error: 'lines must be a non-empty array of LrcLine objects.' });
@@ -876,6 +1039,10 @@ async function startServer() {
       }
 
       const { safeLines, uniqueLines } = deduplicateLrcLines(lines);
+      if (uniqueLines.length === 0) {
+        res.status(400).json({ error: 'No non-empty lyric lines were provided.' });
+        return;
+      }
       const trackContext = [trackTitle, artist].filter(Boolean).join(' — ');
       const inputPrompt = `${trackContext ? `Song: ${trackContext}\n` : ''}Target Translation Language: ${targetLanguage}\n\nAnnotate all ${uniqueLines.length} unique lyric lines below in one batch:\n${JSON.stringify(uniqueLines)}`;
 
@@ -919,26 +1086,29 @@ async function startServer() {
   app.post('/api/annotate/line', async (req, res) => {
     try {
       getApiKey();
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
       const {
         line,
         previousLines = [],
-        targetLanguage = 'English',
-        model = 'auto',
-      } = req.body as {
+        targetLanguage: rawTargetLanguage = 'English',
+        model: rawModel = 'auto',
+      } = body as {
         line?: string;
         previousLines?: string[];
         targetLanguage?: string;
         model?: string;
       };
 
-      const cleanedLine = String(line ?? '').trim();
+      const cleanedLine = sanitizeShortText(line, 500);
+      const targetLanguage = sanitizeShortText(rawTargetLanguage, 40, 'English');
+      const model = sanitizeShortText(rawModel, 80, 'auto');
       if (!cleanedLine) {
         res.status(400).json({ error: 'line text is required.' });
         return;
       }
 
       const contextLines = Array.isArray(previousLines)
-        ? previousLines.slice(-2).map((l) => String(l).trim()).filter(Boolean)
+        ? previousLines.slice(-2).map((l) => sanitizeShortText(l, 400)).filter(Boolean)
         : [];
 
       const prompt = [
@@ -995,13 +1165,14 @@ async function startServer() {
   app.post('/api/lookup/word', async (req, res) => {
     try {
       getApiKey();
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
       const {
         word,
-        line = '',
-        targetLanguage = 'English',
-        trackTitle = '',
-        model = 'auto',
-      } = req.body as {
+        line: rawLine = '',
+        targetLanguage: rawTargetLanguage = 'English',
+        trackTitle: rawTrackTitle = '',
+        model: rawModel = 'auto',
+      } = body as {
         word?: string;
         line?: string;
         targetLanguage?: string;
@@ -1009,7 +1180,11 @@ async function startServer() {
         model?: string;
       };
 
-      const cleanedWord = String(word ?? '').trim();
+      const cleanedWord = sanitizeShortText(word, 120);
+      const line = sanitizeShortText(rawLine, 500);
+      const targetLanguage = sanitizeShortText(rawTargetLanguage, 40, 'English');
+      const trackTitle = sanitizeShortText(rawTrackTitle, 200);
+      const model = sanitizeShortText(rawModel, 80, 'auto');
       if (!cleanedWord) {
         res.status(400).json({ error: 'word is required.' });
         return;
@@ -1062,14 +1237,14 @@ async function startServer() {
     const started = Date.now();
     try {
       getApiKey();
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
       const {
         audioBase64,
-        targetLanguage = 'English',
-        trackTitle = '',
+        targetLanguage: rawTargetLanguage = 'English',
         previousLines = [],
-        durationSec = 5.5,
-        model = 'auto',
-      } = req.body as {
+        durationSec: rawDurationSec = 5.5,
+        model: rawModel = 'auto',
+      } = body as {
         audioBase64?: string;
         targetLanguage?: string;
         trackTitle?: string;
@@ -1078,14 +1253,22 @@ async function startServer() {
         model?: string;
       };
 
+      const targetLanguage = sanitizeShortText(rawTargetLanguage, 40, 'English');
+      const model = sanitizeShortText(rawModel, 80, 'auto');
+      const durationSec = Math.max(1, Math.min(20, Number(rawDurationSec) || 5.5));
       const cleanedBase64 = String(audioBase64 ?? '').trim();
-      if (!cleanedBase64 || cleanedBase64.length < 100) {
-        res.status(400).json({ error: 'audioBase64 WAV payload is required.' });
+      if (
+        !cleanedBase64 ||
+        cleanedBase64.length < 100 ||
+        cleanedBase64.length > 1_800_000 ||
+        !/^[A-Za-z0-9+/=\s]+$/.test(cleanedBase64)
+      ) {
+        res.status(400).json({ error: 'Valid audioBase64 WAV payload is required.' });
         return;
       }
 
       const prevContext = Array.isArray(previousLines)
-        ? previousLines.slice(-4).map((l) => String(l).trim()).filter(Boolean)
+        ? previousLines.slice(-4).map((l) => sanitizeShortText(l, 400)).filter(Boolean)
         : [];
 
       const textPrompt = [
@@ -1213,19 +1396,23 @@ async function startServer() {
 
     try {
       getApiKey();
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
       const {
         videoId: rawVideoId,
-        targetLanguage = 'English',
-        trackTitle = '',
-        model = 'auto',
-      } = req.body as {
+        targetLanguage: rawTargetLanguage = 'English',
+        trackTitle: rawTrackTitle = '',
+        model: rawModel = 'auto',
+      } = body as {
         videoId?: string;
         targetLanguage?: string;
         trackTitle?: string;
         model?: string;
       };
 
-      const cleanedId = extractYouTubeVideoId(String(rawVideoId ?? '').trim());
+      const targetLanguage = sanitizeShortText(rawTargetLanguage, 40, 'English');
+      const trackTitle = sanitizeShortText(rawTrackTitle, 200);
+      const model = sanitizeShortText(rawModel, 80, 'auto');
+      const cleanedId = extractYouTubeVideoId(sanitizeShortText(rawVideoId, 200));
       if (!cleanedId) {
         writeEvent('error', { error: 'Valid YouTube video ID or URL is required.' });
         res.end();
@@ -1340,14 +1527,46 @@ async function startServer() {
 
   // HTTP server + WebSocket bridge for Mode B Live Audio Transcription
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+
+  function isAllowedWebSocketOrigin(request: http.IncomingMessage): boolean {
+    const originHeader = request.headers.origin;
+    if (!originHeader) return true;
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const allowedHosts = new Set<string>();
+      const rawHost = request.headers.host;
+      if (rawHost) allowedHosts.add(rawHost.toLowerCase());
+      const forwardedHost = request.headers['x-forwarded-host'];
+      if (typeof forwardedHost === 'string') {
+        forwardedHost
+          .split(',')
+          .map((h) => h.trim().toLowerCase())
+          .filter(Boolean)
+          .forEach((h) => allowedHosts.add(h));
+      }
+      return allowedHosts.has(originHost);
+    } catch {
+      return false;
+    }
+  }
 
   server.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
     if (reqUrl.pathname === '/ws/transcribe-live') {
+      if (!isAllowedWebSocketOrigin(request)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });
+      return;
+    }
+    if (process.env.NODE_ENV === 'production') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
     }
   });
 
@@ -1402,12 +1621,13 @@ async function startServer() {
           },
           onerror: (event: unknown) => {
             if (!isClosing) {
-              const msg =
+              const msg = sanitizeClientErrorMessage(
                 event instanceof Error
                   ? event.message
                   : typeof event === 'object' && event !== null && 'message' in event
                     ? String((event as { message: unknown }).message)
-                    : 'Gemini Live WebSocket error';
+                    : 'Gemini Live WebSocket error'
+              );
               sendSafe({ type: 'error', message: msg });
             }
           },
@@ -1429,7 +1649,12 @@ async function startServer() {
       if (!liveSession) return;
       try {
         const msg = JSON.parse(raw.toString()) as { type?: string; data?: string };
-        if (msg.type === 'audio' && msg.data) {
+        if (
+          msg.type === 'audio' &&
+          typeof msg.data === 'string' &&
+          msg.data.length > 0 &&
+          msg.data.length <= 200_000
+        ) {
           liveSession.sendRealtimeInput({
             audio: {
               data: msg.data,

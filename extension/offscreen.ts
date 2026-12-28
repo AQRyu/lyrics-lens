@@ -5,6 +5,7 @@ import {
   type EmittedAudioWindow,
 } from '../src/shared/liveAudioWindow.ts';
 import { formatTimestamp } from '../src/shared/lrcParser.ts';
+import { maskSecretText } from '../src/shared/secretMask.ts';
 import type { AnnotatedLine, LiveDebugLogEntry } from '../src/shared/types.ts';
 import { transcribeLiveAudioChunkInExtension } from './geminiExtensionClient.ts';
 
@@ -128,7 +129,11 @@ async function drainWindowQueue(): Promise<void> {
         }
       } catch (err) {
         if (!isActive) return;
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = maskSecretText(
+          err instanceof Error ? err.message : String(err),
+          [currentApiKey],
+          320
+        );
         emitLog('gemini', 'error', `Chunk @ ${tsLabel} failed`, msg);
         if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
           relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'error', error: msg });
@@ -236,6 +241,7 @@ async function startTabCapture(params: {
 function stopTabCapture(): void {
   const wasActive = isActive;
   isActive = false;
+  currentApiKey = '';
   pendingWindows = [];
   windowBuffer = null;
 
@@ -276,12 +282,20 @@ function stopTabCapture(): void {
   relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'idle' });
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id || sender.tab) {
+    return false;
+  }
+
   if (message?.type === 'LYRICLENS_OFFSCREEN_START') {
     startTabCapture(message)
       .then(() => sendResponse({ ok: true }))
       .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = maskSecretText(
+          err instanceof Error ? err.message : String(err),
+          [currentApiKey, typeof message?.apiKey === 'string' ? message.apiKey : ''],
+          320
+        );
         emitLog('audio', 'error', 'Tab audio capture error', msg);
         relayToTab({ type: 'LYRICLENS_LIVE_STATUS', status: 'error', error: msg });
         stopTabCapture();

@@ -121,10 +121,15 @@
       </div>
 
       <div class="field">
-        <label for="apiKeyInput">Gemini API Key (stored in chrome.storage.local)</label>
+        <div class="header" style="margin-bottom:0;">
+          <label for="apiKeyInput">Gemini API Key (this device only)</label>
+          <span id="savedKeyBadge" class="meta"></span>
+        </div>
         <div class="row">
           <input id="apiKeyInput" type="password" placeholder="AIza..." autocomplete="off" />
           <button id="saveKeyBtn" type="button">Save</button>
+          <button id="testKeyBtn" type="button" title="Verify this API key works with Gemini">Test</button>
+          <button id="clearKeyBtn" class="btn-danger" type="button" title="Remove saved Gemini API key from this browser">Clear</button>
         </div>
       </div>
 
@@ -155,6 +160,17 @@
         <input id="karaokeModeToggle" type="checkbox" style="width:16px;height:16px;accent-color:#f59e0b;flex-shrink:0;" />
       </label>
 
+      <label
+        for="lrclibOnlyToggle"
+        style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;padding:8px 10px;border-radius:7px;background:#12151c;border:1px solid rgba(255,255,255,0.08);"
+      >
+        <span style="display:flex;flex-direction:column;gap:2px;">
+          <span style="color:#f1f3f7;font-size:12px;font-weight:600;">Privacy: LRCLIB only</span>
+          <span style="color:#8e96a8;font-size:10.5px;">Skip Kugou &amp; NetEase servers when searching lyrics</span>
+        </span>
+        <input id="lrclibOnlyToggle" type="checkbox" style="width:16px;height:16px;accent-color:#f59e0b;flex-shrink:0;" />
+      </label>
+
       <div class="divider"></div>
 
       <div class="field">
@@ -178,6 +194,21 @@
       </div>
 
       <button id="toggleOverlayBtn" type="button">Show / Hide Floating Overlay</button>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <label>Local Backup &amp; Privacy (excludes API key)</label>
+          <span id="storageStats" class="meta">0 / 200 songs</span>
+        </div>
+        <div class="row">
+          <button id="exportBackupBtn" style="flex: 1" type="button">Export JSON</button>
+          <button id="importBackupBtn" style="flex: 1" type="button">Import JSON</button>
+          <button id="clearDataBtn" class="btn-danger" type="button" title="Delete all locally saved songs and history">Wipe</button>
+          <input id="importBackupInput" type="file" accept=".json,application/json" style="display:none" />
+        </div>
+      </div>
 
       <div id="statusMsg" class="status"></div>
     </div>

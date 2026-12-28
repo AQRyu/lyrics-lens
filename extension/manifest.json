@@ -12,13 +12,11 @@
   ],
   "host_permissions": [
     "https://lrclib.net/*",
-    "https://mobilecdn.kugou.com/*",
     "https://mobiles.kugou.com/*",
     "https://krcs.kugou.com/*",
     "https://lyrics.kugou.com/*",
     "https://music.163.com/*",
-    "https://generativelanguage.googleapis.com/*",
-    "wss://generativelanguage.googleapis.com/*"
+    "https://generativelanguage.googleapis.com/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -40,12 +38,6 @@
       ],
       "js": ["content.js"],
       "run_at": "document_idle"
-    }
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": ["pcm-worklet.js"],
-      "matches": ["<all_urls>"]
     }
   ]
 }
