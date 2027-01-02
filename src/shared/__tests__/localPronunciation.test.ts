@@ -40,15 +40,15 @@ describe('localPronunciation', () => {
 
   it('detects same-language Vietnamese and English tracks for zero-API fast path', () => {
     const viLines = [
-      { original: 'Vờ vô tư nhưng lao đao biết mấy khi thấy em buồn' },
-      { original: 'Người đã đi xa rồi bỏ lại mình anh nơi đây' },
+      { original: 'Cơn mưa nhẹ rơi trên con phố quen chiều nay' },
+      { original: 'Ngọn đèn vàng hắt bóng theo bước chân người đi' },
     ];
     expect(isSameLanguageTrack(viLines, 'Vietnamese').isSame).toBe(true);
     expect(isSameLanguageTrack(viLines, 'English').isSame).toBe(false);
 
     const enLines = [
-      { original: 'We were both young when I first saw you' },
-      { original: 'I close my eyes and the flashback starts' },
+      { original: 'Lantern light flickers softly over the harbor road' },
+      { original: 'Evening wind carries quiet melodies across the bay' },
     ];
     expect(isSameLanguageTrack(enLines, 'English').isSame).toBe(true);
     expect(isSameLanguageTrack(enLines, 'Vietnamese').isSame).toBe(false);

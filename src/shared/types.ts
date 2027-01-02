@@ -194,7 +194,7 @@ export const DEFAULT_OVERLAY_PREFS: OverlayPreferences = {
   targetLanguage: 'English',
   modelPreference: 'auto',
   autoFetchNewSongs: false,
-  lrclibOnly: false,
+  lrclibOnly: true,
   viewMode: 'card',
   pronunciationStyle: 'standard',
   transitionStyle: 'glide',

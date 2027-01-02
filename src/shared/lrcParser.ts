@@ -1,13 +1,16 @@
 import type { AnnotatedLine, AnnotatedTrack, LrcLine } from './types.ts';
+import { extractLrcHeaderOffsetMs, stripEnhancedLrcTags } from './timingSync.ts';
 
-const TIMESTAMP_REGEX = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+const TIMESTAMP_REGEX = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
 
 /**
- * Parses standard timestamped .lrc text into sorted millisecond-indexed lyric lines.
- * Supports multi-timestamp lines like [00:12.00][01:20.50]Chorus line.
+ * Parses standard and Enhanced timestamped .lrc text into sorted millisecond-indexed lyric lines.
+ * Supports multi-timestamp lines (`[00:12.00][01:20.50]Chorus`), header `[offset:+/-ms]` tags,
+ * and strips inline word-level Enhanced LRC `<00:12.34>` tags cleanly.
  */
 export function parseLrc(lrcText: string): LrcLine[] {
   const results: LrcLine[] = [];
+  const headerOffsetMs = extractLrcHeaderOffsetMs(lrcText);
   const rawLines = lrcText.split(/\r?\n/);
 
   for (const rawLine of rawLines) {
@@ -25,12 +28,14 @@ export function parseLrc(lrcText: string): LrcLine[] {
           : fracStr.length === 2
             ? parseInt(fracStr, 10) * 10
             : parseInt(fracStr.slice(0, 3), 10);
-      timestamps.push((minutes * 60 + seconds) * 1000 + millis);
+      const rawMs = (minutes * 60 + seconds) * 1000 + millis;
+      // Standard LRC [offset:+N] shifts lyrics N ms earlier; [offset:-N] shifts them later
+      timestamps.push(Math.max(0, rawMs - headerOffsetMs));
     }
 
     if (timestamps.length === 0) continue;
 
-    const text = rawLine.replace(TIMESTAMP_REGEX, '').trim();
+    const text = stripEnhancedLrcTags(rawLine.replace(TIMESTAMP_REGEX, ''));
     if (!text) continue;
 
     for (const startTimeMs of timestamps) {
@@ -226,7 +231,7 @@ export function buildCacheKey(videoId: string, targetLanguage: string): string {
 export type ExportFormat = 'txt' | 'md' | 'lrc';
 
 export function exportTranscript(track: AnnotatedTrack | null, lines: AnnotatedLine[], format: ExportFormat): string {
-  const title = track?.title || 'Live LyricLens Session';
+  const title = track?.title || 'LyricLens Session';
   const artist = track?.artist ? ` — ${track.artist}` : '';
 
   if (format === 'lrc') {

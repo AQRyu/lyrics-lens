@@ -11,24 +11,25 @@ describe('lrcMatcher', () => {
   it('never picks unrelated Chinese lyrics for a 100% Vietnamese cover video', () => {
     const vietnameseCandidate: LrclibTrack = {
       id: 101,
-      trackName: 'Viên Đá Nhỏ',
-      artistName: 'Hải Băng',
+      trackName: 'Ánh Đèn Phố Cũ',
+      artistName: 'Minh An',
       duration: 245,
-      syncedLyrics: '[00:05.00]Vờ vô tư nhưng lao đao biết mấy khi thấy em buồn\n[00:10.00]Mình anh nơi đây mang bao nỗi nhớ về em',
+      syncedLyrics:
+        '[00:05.00]Cơn mưa nhẹ rơi trên con phố quen chiều nay\n[00:10.00]Ngọn đèn vàng hắt bóng theo bước chân người đi',
       provider: 'lrclib',
     };
     const unrelatedChineseCandidate: LrclibTrack = {
       id: 202,
-      trackName: '小石头',
-      artistName: '田江宇',
+      trackName: '秋风夜雨',
+      artistName: '林晨宇',
       duration: 244,
-      syncedLyrics: '[00:05.00]我多么希望一直做小石头\n[00:10.00]陪在你身边不走',
+      syncedLyrics: '[00:05.00]细雨落在石板街的灯笼下\n[00:10.00]微风吹散了远方的思念',
       provider: 'kugou',
     };
 
     const ranked = rankLrclibCandidates([unrelatedChineseCandidate, vietnameseCandidate], {
-      rawTitle: 'Viên Đá Nhỏ (R&B Ver.) - Tịch Dương Cover | Thanh xuân của thế hệ 8x,9x...',
-      expectedTitle: 'Viên Đá Nhỏ',
+      rawTitle: 'Ánh Đèn Phố Cũ (R&B Ver.) - Nam Phương Cover | Acoustic Session',
+      expectedTitle: 'Ánh Đèn Phố Cũ',
       durationSec: 246,
       preferNativeScript: false,
     });
@@ -39,16 +40,16 @@ describe('lrcMatcher', () => {
   it('rejects unrelated CJK candidates completely when only CJK tracks exist for a Vietnamese song', () => {
     const unrelatedChineseCandidate: LrclibTrack = {
       id: 202,
-      trackName: '小石头',
-      artistName: '田江宇',
+      trackName: '秋风夜雨',
+      artistName: '林晨宇',
       duration: 244,
-      syncedLyrics: '[00:05.00]我多么希望一直做小石头\n[00:10.00]陪在你身边不走',
+      syncedLyrics: '[00:05.00]细雨落在石板街的灯笼下\n[00:10.00]微风吹散了远方的思念',
       provider: 'kugou',
     };
 
     const ranked = rankLrclibCandidates([unrelatedChineseCandidate], {
-      rawTitle: 'Viên Đá Nhỏ (R&B Ver.) - Tịch Dương Cover',
-      expectedTitle: 'Viên Đá Nhỏ',
+      rawTitle: 'Ánh Đèn Phố Cũ (R&B Ver.) - Nam Phương Cover',
+      expectedTitle: 'Ánh Đèn Phố Cũ',
       durationSec: 246,
       preferNativeScript: false,
     });
@@ -57,10 +58,10 @@ describe('lrcMatcher', () => {
   });
 
   it('identifies subtitled Asian uploads and extracts native script queries', () => {
-    const raw = '[Vietsub + Pinyin] 我借人间二两墨 - L (桃籽), 周林枫';
+    const raw = '[Vietsub + Pinyin] 台北夜雨月光 - 林晨宇 (Lin Chen-Yu)';
     expect(isSubtitledForeignUpload(raw)).toBe(true);
     expect(hasNativeAsianScript(raw)).toBe(true);
     const extracted = extractNativeQueriesFromText(raw);
-    expect(extracted.queries.some((q) => q.includes('我借人间二两墨'))).toBe(true);
+    expect(extracted.queries.some((q) => q.includes('台北夜雨月光'))).toBe(true);
   });
 });

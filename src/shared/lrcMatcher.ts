@@ -1,4 +1,5 @@
 import type { AnnotatedTrack, LrclibTrack } from './types.ts';
+import { analyzeLrcTimestampQuality } from './timingSync.ts';
 
 const HANZI_REGEX = /[\u4E00-\u9FFF]/;
 const KANA_REGEX = /[\u3040-\u30FF]/;
@@ -10,6 +11,9 @@ const SUBTITLED_UPLOAD_REGEX =
 
 const REMIX_VARIANT_REGEX =
   /\b(dj|remix|sped\s*up|nightcore|slowed|reverb|8d|mashup|instrumental|karaoke|ver\.?\s*cover|piano\s*ver|guitar\s*ver|lofi)\b/i;
+
+const LIVE_ACOUSTIC_VARIANT_REGEX =
+  /(\blive\b|\bconcert\b|\bunplugged\b|\bacoustic\b|现场版?|現場版?|演唱会|演唱會)/i;
 
 const CREDIT_LINE_REGEX =
   /^(trình\s*bày|ca\s*sĩ|sáng\s*tác|lời\s*việt|vietsub|sub|translator|edit|timing|encode|作词|作曲|编曲|演唱|制作人|混音|母带|和声|吉他|录音|监制|词\s*[:：]|曲\s*[:：]|[-—–_·•\s]+$)/i;
@@ -335,6 +339,7 @@ export function rankLrclibCandidates(
   );
 
   const videoWantsRemix = REMIX_VARIANT_REGEX.test(context.rawTitle || '');
+  const videoWantsLiveOrAcoustic = LIVE_ACOUSTIC_VARIANT_REGEX.test(context.rawTitle || '');
   const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
   const normalizedNativeTitles = Array.from(
     new Set(
@@ -409,13 +414,19 @@ export function rankLrclibCandidates(
       score -= 150;
     }
 
+    if (isSynced) {
+      const tsQuality = analyzeLrcTimestampQuality(c.syncedLyrics, context.durationSec);
+      score += tsQuality.qualityScoreDelta;
+    }
+
     if (typeof durationDeltaSec === 'number') {
-      if (durationDeltaSec <= 2) score += 75;
-      else if (durationDeltaSec <= 5) score += 55;
-      else if (durationDeltaSec <= 10) score += 30;
-      else if (durationDeltaSec <= 20) score += 5;
-      else if (durationDeltaSec <= 40) score -= 25;
-      else score -= 55;
+      if (durationDeltaSec <= 1) score += 85;
+      else if (durationDeltaSec <= 3) score += 70;
+      else if (durationDeltaSec <= 6) score += 50;
+      else if (durationDeltaSec <= 12) score += 25;
+      else if (durationDeltaSec <= 22) score += 0;
+      else if (durationDeltaSec <= 40) score -= 30;
+      else score -= 65;
     }
 
     const baseTrackTitle = (c.trackName || '').replace(/\s*[\(（\[【].*?[\)）\]】]\s*/g, '').trim();
@@ -481,6 +492,12 @@ export function rankLrclibCandidates(
     const candidateLabel = `${c.trackName || ''} ${c.artistName || ''} ${c.albumName || ''}`;
     if (!videoWantsRemix && REMIX_VARIANT_REGEX.test(candidateLabel)) {
       score -= 40;
+    }
+    const candidateIsLiveOrAcoustic = LIVE_ACOUSTIC_VARIANT_REGEX.test(candidateLabel);
+    if (!videoWantsLiveOrAcoustic && candidateIsLiveOrAcoustic) {
+      score -= 30;
+    } else if (videoWantsLiveOrAcoustic && candidateIsLiveOrAcoustic) {
+      score += 20;
     }
 
     if (meaningfulLines >= 12) score += 15;

@@ -69,7 +69,7 @@ export async function lookupLrclibTrack(params: {
   if (params.query) qs.set('q', params.query);
   if (params.rawTitle) qs.set('raw_title', params.rawTitle);
   if (params.videoId) qs.set('video_id', params.videoId);
-  if (params.lrclibOnly) qs.set('lrclib_only', '1');
+  qs.set('lrclib_only', params.lrclibOnly === false ? '0' : '1');
 
   const res = await fetch(`/api/lrclib/lookup?${qs.toString()}`);
   return readJsonSafe(res, 'LRCLIB lookup failed');
@@ -82,7 +82,7 @@ export async function searchLrclib(
 ): Promise<LrclibTrack[]> {
   const qs = new URLSearchParams({ q: query });
   if (duration && duration > 0) qs.set('duration', String(Math.round(duration)));
-  if (lrclibOnly) qs.set('lrclib_only', '1');
+  qs.set('lrclib_only', lrclibOnly === false ? '0' : '1');
   const res = await fetch(`/api/lrclib/search?${qs.toString()}`);
   const data = await readJsonSafe<{ results?: LrclibTrack[] }>(res, 'LRCLIB search failed');
   return data.results ?? [];

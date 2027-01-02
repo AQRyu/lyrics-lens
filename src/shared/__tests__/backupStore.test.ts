@@ -6,8 +6,8 @@ describe('backupStore', () => {
   const sampleTrack: AnnotatedTrack = {
     cacheKey: 'lyriclens:v2:yt:Q90FkLGTBL0:vietnamese',
     videoId: 'yt:Q90FkLGTBL0',
-    title: 'Viên Đá Nhỏ',
-    artist: 'Tịch Dương',
+    title: 'Ánh Đèn Phố Cũ',
+    artist: 'Minh An',
     source: 'lrc',
     provider: 'lrclib',
     detectedLanguage: 'Vietnamese',
@@ -18,7 +18,7 @@ describe('backupStore', () => {
       {
         id: 'line-1',
         startTimeMs: 5000,
-        original: 'Vờ vô tư nhưng lao đao',
+        original: 'Cơn mưa nhẹ rơi trên con phố quen',
         pronunciation: '',
         translation: '',
         isFinal: true,
@@ -50,7 +50,7 @@ describe('backupStore', () => {
 
     const parsed = parseBackupPayload(JSON.stringify(payload));
     expect(parsed.tracks).toHaveLength(1);
-    expect(parsed.tracks[0].title).toBe('Viên Đá Nhỏ');
+    expect(parsed.tracks[0].title).toBe('Ánh Đèn Phố Cũ');
     expect(parsed.prefs?.pronunciationStyle).toBe('karaoke');
     expect(parsed.prefs?.transitionStyle).toBe('focus');
     expect(parsed.prefs?.calmHighlight).toBe(false);
@@ -107,7 +107,7 @@ describe('backupStore', () => {
     expect(merged.viewMode).toBe('subtitle');
     expect(merged.transitionStyle).toBe('glide');
     expect(merged.calmHighlight).toBe(true);
-    expect(merged.lrclibOnly).toBe(false);
+    expect(merged.lrclibOnly).toBe(true);
     expect(merged.size).toEqual({ width: 340, bodyHeight: 720, barWidth: 1200 });
   });
 });

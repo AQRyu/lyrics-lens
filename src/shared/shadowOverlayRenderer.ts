@@ -32,12 +32,22 @@ import {
   type PracticeLoopBounds,
   type PracticeLoopRange,
 } from './practiceLoop.ts';
+import {
+  analyzeTimingMismatch,
+  computeTwoPointDriftWarp,
+  type SyncAnchorPoint,
+} from './timingSync.ts';
+import {
+  chooseLyricScrollOmega,
+  stepCriticallyDampedSpring,
+} from './smoothScroll.ts';
 
 export interface OverlayState {
   mode: PipelineMode;
   track: AnnotatedTrack | null;
   lines: AnnotatedLine[];
   currentTimeMs: number;
+  videoDurationSec?: number;
   playbackRate?: number;
   interimText: string;
   liveStatus: LiveSessionStatus;
@@ -65,7 +75,7 @@ export interface OverlayCallbacks {
   onManualSearchLrclib?: (query: string) => Promise<LrclibTrack[]>;
   onSaveCustomTimings?: (
     updatedLines: AnnotatedLine[],
-    options?: { resetOffset?: boolean; reason?: 'tap-sync' | 'edit' }
+    options?: { resetOffset?: boolean; reason?: 'tap-sync' | 'edit' | 'drift-sync' }
   ) => void;
   onLookupWord?: (params: { word: string; line: string }) => Promise<WordBreakdown>;
   onAnnotateLine?: (params: {
@@ -524,9 +534,19 @@ const SHADOW_STYLES = `
 .ll-body {
   max-height: 276px;
   overflow-y: auto;
-  padding: 14px 16px 18px;
-  scroll-behavior: smooth;
+  padding: 0 16px;
+  scroll-behavior: auto;
   position: relative;
+}
+
+.ll-lines-track {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: var(--ll-track-pad-top, 84px);
+  padding-bottom: var(--ll-track-pad-bottom, 148px);
+  will-change: transform;
 }
 
 .ll-body::-webkit-scrollbar {
@@ -548,9 +568,13 @@ const SHADOW_STYLES = `
 .ll-line {
   padding: 10px 12px;
   border-radius: 10px;
-  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms ease, background 180ms ease;
-  opacity: 0.44;
-  transform: scale(0.985);
+  transition:
+    transform 440ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 380ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 360ms ease,
+    box-shadow 360ms ease;
+  opacity: 0.42;
+  transform: scale(0.92);
   transform-origin: left center;
   display: flex;
   flex-direction: column;
@@ -567,7 +591,8 @@ const SHADOW_STYLES = `
 }
 
 .ll-line.ll-near {
-  opacity: 0.68;
+  opacity: 0.66;
+  transform: scale(0.96);
 }
 
 .ll-line.ll-active {
@@ -592,18 +617,17 @@ const SHADOW_STYLES = `
 }
 
 .ll-original {
-  font-size: 16px;
-  line-height: 1.45;
-  font-weight: 500;
+  font-size: calc(18.5px * var(--ll-font-scale, 1));
+  line-height: 1.42;
+  font-weight: 600;
+  letter-spacing: 0.008em;
   color: #E2E8F0;
   user-select: text;
+  transition: color 340ms ease;
 }
 
 .ll-line.ll-active .ll-original {
-  font-size: 20px;
-  font-weight: 700;
   color: #FBBF24;
-  letter-spacing: 0.01em;
 }
 
 .ll-time-seek {
@@ -672,29 +696,30 @@ const SHADOW_STYLES = `
 }
 
 .ll-pronunciation {
-  font-size: 13px;
+  font-size: calc(13.5px * var(--ll-font-scale, 1));
   line-height: 1.45;
+  font-weight: 450;
   color: #CBD5E1;
   letter-spacing: 0.015em;
   user-select: text;
+  transition: color 340ms ease;
 }
 
 .ll-line.ll-active .ll-pronunciation {
-  font-size: 14px;
   color: #FDE68A;
 }
 
 .ll-translation {
-  font-size: 13.5px;
+  font-size: calc(14px * var(--ll-font-scale, 1));
   line-height: 1.45;
+  font-weight: 450;
   color: #94A0B8;
   user-select: text;
+  transition: color 340ms ease;
 }
 
 .ll-line.ll-active .ll-translation {
-  font-size: 15px;
   color: #F8FAFC;
-  font-weight: 500;
 }
 
 .ll-interim {
@@ -743,7 +768,7 @@ const SHADOW_STYLES = `
   font-size: 11.5px;
   color: #FDE68A;
   padding: 7px 10px;
-  margin-bottom: 10px;
+  margin: 12px 0 6px;
   border-radius: 8px;
   background: rgba(245, 158, 11, 0.1);
   border: 1px solid rgba(245, 158, 11, 0.24);
@@ -754,7 +779,7 @@ const SHADOW_STYLES = `
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 8px 4px;
+  padding: 16px 4px 18px;
 }
 
 .ll-skel-row {
@@ -819,15 +844,28 @@ const SHADOW_STYLES = `
   color: #FBBF24;
 }
 
-.ll-original {
-  font-size: calc(15.5px * var(--ll-font-scale, 1));
+.ll-footer-hover {
+  color: #CBD5E1;
 }
 
-.ll-pronunciation {
+.ll-display-hint {
+  flex-basis: 100%;
+  font-size: 10.5px;
+  color: #8E96A8;
+  line-height: 1.35;
+  padding-top: 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.ll-collapsed-preview .ll-original {
+  font-size: calc(16.5px * var(--ll-font-scale, 1));
+}
+
+.ll-collapsed-preview .ll-pronunciation {
   font-size: calc(12.5px * var(--ll-font-scale, 1));
 }
 
-.ll-translation {
+.ll-collapsed-preview .ll-translation {
   font-size: calc(13px * var(--ll-font-scale, 1));
 }
 
@@ -841,6 +879,31 @@ const SHADOW_STYLES = `
   background: rgba(15, 18, 24, 0.9);
   font-size: 11.5px;
   color: #CBD5E1;
+}
+
+.ll-sync-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(15, 18, 24, 0.9);
+  font-size: 11.5px;
+  color: #CBD5E1;
+}
+
+.ll-sync-panel-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ll-sync-panel-hint {
+  font-size: 10.5px;
+  color: #8E96A8;
 }
 
 .ll-slider-group {
@@ -909,12 +972,6 @@ const SHADOW_STYLES = `
   font-weight: 500;
 }
 
-.ll-karaoke-mode .ll-line.ll-active .ll-pronunciation.ll-karaoke-target,
-.ll-karaoke-mode .ll-collapsed-preview .ll-pronunciation.ll-karaoke-target,
-.ll-karaoke-mode .ll-focus-current .ll-pronunciation.ll-karaoke-target {
-  font-weight: 600;
-}
-
 .ll-karaoke-mode .ll-line.ll-active .ll-karaoke-target,
 .ll-karaoke-mode .ll-collapsed-preview .ll-karaoke-target,
 .ll-karaoke-mode .ll-focus-current .ll-karaoke-target {
@@ -949,9 +1006,9 @@ const SHADOW_STYLES = `
 /* Smooth Glide Mode: zero layout reflow, gentle GPU easing, soft edge vignette */
 .ll-overlay.ll-transition-glide .ll-body {
   scroll-behavior: auto;
-  padding: 24px 16px 38px;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 13%, #000 84%, transparent 100%);
-  mask-image: linear-gradient(to bottom, transparent 0%, #000 13%, #000 84%, transparent 100%);
+  padding: 0 16px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 84%, transparent 100%);
 }
 
 .ll-overlay.ll-transition-glide .ll-line {
@@ -959,7 +1016,7 @@ const SHADOW_STYLES = `
   transform: scale(0.965);
   transform-origin: left center;
   transition:
-    transform 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 440ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 380ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 360ms ease,
     box-shadow 360ms ease;
@@ -1024,11 +1081,11 @@ const SHADOW_STYLES = `
   color: rgba(226, 232, 240, 0.62);
 }
 
-/* Focus Stage Mode: 2-line fixed anchor (Current + Up Next, zero scroll motion) */
+/* Focus Stage Mode: 2-line fixed anchor (Current + Up Next, smooth vertical slide-in) */
 @keyframes ll-soft-crossfade {
   from {
-    opacity: 0.18;
-    transform: translate3d(0, 3px, 0);
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
   }
   to {
     opacity: 1;
@@ -1052,6 +1109,7 @@ const SHADOW_STYLES = `
   padding: 12px 14px;
   border-radius: 10px;
   min-height: 76px;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -1065,11 +1123,12 @@ const SHADOW_STYLES = `
   box-shadow: inset 2.5px 0 0 rgba(251, 191, 36, 0.72);
 }
 
-.ll-focus-current-inner {
+.ll-focus-current-inner,
+.ll-focus-next-inner {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  animation: ll-soft-crossfade 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ll-soft-crossfade 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .ll-focus-current .ll-original {
@@ -1170,7 +1229,7 @@ const SHADOW_STYLES = `
   display: flex;
   flex-direction: column;
   gap: 3px;
-  animation: ll-soft-crossfade 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: ll-soft-crossfade 400ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .ll-bar-current .ll-original {
@@ -1913,7 +1972,7 @@ const SHADOW_STYLES = `
 
 /**
  * Self-contained Shadow DOM Floating Synced Lyrics Overlay.
- * Shared identically between the AI Studio Web Preview sandbox and the Chrome MV3 content script.
+ * Shared identically between the Web Studio stage and the Chrome MV3 content script.
  */
 export class ShadowLyricsOverlay {
   private hostEl: HTMLElement;
@@ -1927,12 +1986,12 @@ export class ShadowLyricsOverlay {
   private drawerInputEl: HTMLInputElement;
   private drawerListEl: HTMLDivElement;
   private displayPanelEl: HTMLDivElement;
+  private displayHintEl: HTMLDivElement;
+  private syncPanelEl: HTMLDivElement;
   private fontScaleInputEl: HTMLInputElement;
   private fontScaleValEl: HTMLSpanElement;
   private opacityInputEl: HTMLInputElement;
   private opacityValEl: HTMLSpanElement;
-  private styleStandardBtn: HTMLButtonElement;
-  private styleKaraokeBtn: HTMLButtonElement;
   private motionGlideBtn: HTMLButtonElement;
   private motionFocusBtn: HTMLButtonElement;
   private motionClassicBtn: HTMLButtonElement;
@@ -1968,6 +2027,7 @@ export class ShadowLyricsOverlay {
   private moreBtn: HTMLButtonElement;
   private practiceBtn: HTMLButtonElement;
   private tapSyncBtn: HTMLButtonElement;
+  private syncTapBtn: HTMLButtonElement;
   private logsBtn: HTMLButtonElement;
   private matchesBtn: HTMLButtonElement;
   private refreshBtn: HTMLButtonElement;
@@ -1976,9 +2036,12 @@ export class ShadowLyricsOverlay {
   private pronBtn: HTMLButtonElement;
   private transBtn: HTMLButtonElement;
   private karaokeBtn: HTMLButtonElement;
+  private syncToggleBtn: HTMLButtonElement;
   private langSelect: HTMLSelectElement;
   private offsetGroupEl: HTMLDivElement;
   private offsetValBtn: HTMLButtonElement;
+  private syncHintEl: HTMLSpanElement;
+  private syncUndoBtn: HTMLButtonElement;
   private collapseBtn: HTMLButtonElement;
 
   private state: OverlayState;
@@ -1988,17 +2051,33 @@ export class ShadowLyricsOverlay {
   private lastCollapsedSignature = '';
   private lastDrawerSignature = '';
   private lastLogsSignature = '';
+  private lastRenderedTrackKey = '';
+  private linesTrackEl: HTMLDivElement | null = null;
+  private interimEl: HTMLDivElement | null = null;
   private scrollRafId: number | null = null;
+  private scrollCurrentTop = 0;
+  private scrollTargetTop = 0;
+  private scrollVelocity = 0;
+  private scrollLastFrameTs = 0;
+  private scrollOmega = 7.4;
   private userManualScrollUntil = 0;
   private moreMenuOpen = false;
   private matchDrawerOpen = false;
   private displayPanelOpen = false;
+  private syncPanelOpen = false;
   private shortcutsPanelOpen = false;
   private practicePanelOpen = false;
   private practiceLoop: PracticeLoopRange | null = null;
   private practicePendingStartIndex: number | null = null;
   private loopRepeatCount = 0;
   private lastLoopSeekAtMs = 0;
+  private syncAnchorA: { trackKey: string; point: SyncAnchorPoint } | null = null;
+  private driftUndoSnapshot: {
+    trackKey: string;
+    lines: AnnotatedLine[];
+    prevOffsetMs: number;
+  } | null = null;
+  private dismissedMismatchTrackKey = '';
   private isSearchingManual = false;
   private manualCandidates: LrclibTrack[] | null = null;
   private tapSyncActive = false;
@@ -2017,6 +2096,7 @@ export class ShadowLyricsOverlay {
   private wordPopoverOpen = false;
   private wordPopoverSeq = 0;
   private syncFeedbackText = '';
+  private hoverHintText = '';
   private syncFeedbackTimer: number | null = null;
   private isDragging = false;
   private dragOffset = { x: 0, y: 0 };
@@ -2107,8 +2187,8 @@ export class ShadowLyricsOverlay {
     this.barModeBtn = document.createElement('button');
     this.barModeBtn.className = 'll-icon-btn';
     this.barModeBtn.type = 'button';
-    this.barModeBtn.textContent = 'Bar';
-    this.barModeBtn.title = 'Toggle bottom Subtitle Bar mode';
+    this.barModeBtn.textContent = 'Subtitle';
+    this.barModeBtn.title = 'Switch to a compact bottom subtitle bar (Alt+B)';
     this.barModeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const nextMode = this.state.prefs.viewMode === 'subtitle' ? 'card' : 'subtitle';
@@ -2118,8 +2198,8 @@ export class ShadowLyricsOverlay {
     this.displayBtn = document.createElement('button');
     this.displayBtn.className = 'll-icon-btn';
     this.displayBtn.type = 'button';
-    this.displayBtn.textContent = 'Aa';
-    this.displayBtn.title = 'Display settings: size, opacity, Karaoke style & auto-hide';
+    this.displayBtn.textContent = 'Display';
+    this.displayBtn.title = 'Adjust text size, background opacity, scrolling motion, and highlight tone';
     this.displayBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this.displayPanelOpen = !this.displayPanelOpen;
@@ -2128,29 +2208,10 @@ export class ShadowLyricsOverlay {
       this.updateChromeAutoHide();
     });
 
-    this.editBtn = document.createElement('button');
-    this.editBtn.className = 'll-icon-btn';
-    this.editBtn.type = 'button';
-    this.editBtn.textContent = 'Edit';
-    this.editBtn.title = 'Inline edit lyrics, pronunciation, translation & timestamps';
-    this.editBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.toggleEditMode(!this.editModeActive);
-    });
-
-    this.collapseBtn = document.createElement('button');
-    this.collapseBtn.className = 'll-icon-btn';
-    this.collapseBtn.type = 'button';
-    this.collapseBtn.textContent = 'Collapse';
-    this.collapseBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.callbacks.onUpdatePrefs({ collapsed: !this.state.prefs.collapsed });
-    });
-
     this.moreBtn = document.createElement('button');
     this.moreBtn.className = 'll-icon-btn';
     this.moreBtn.type = 'button';
-    this.moreBtn.title = 'More tools: Matches, Tap Sync, Refresh, Logs & Export';
+    this.moreBtn.title = 'More tools: Practice loop & speed, switch wrong lyrics, edit lyrics, and export';
     const moreLabel = document.createElement('span');
     moreLabel.textContent = '⋯';
     moreLabel.style.fontSize = '14px';
@@ -2166,19 +2227,14 @@ export class ShadowLyricsOverlay {
       this.updateChromeAutoHide();
     });
 
-    headerActions.append(
-      this.barModeBtn,
-      this.displayBtn,
-      this.editBtn,
-      this.collapseBtn,
-      this.moreBtn
-    );
+    headerActions.append(this.barModeBtn, this.displayBtn, this.moreBtn);
 
     if (callbacks.onClose) {
       const closeBtn = document.createElement('button');
       closeBtn.className = 'll-icon-btn';
       closeBtn.type = 'button';
       closeBtn.textContent = 'Hide';
+      closeBtn.title = 'Hide lyrics overlay (press Alt+L anytime to show it again)';
       closeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         callbacks.onClose?.();
@@ -2201,21 +2257,34 @@ export class ShadowLyricsOverlay {
     this.matchesBtn = document.createElement('button');
     this.matchesBtn.className = 'll-menu-item';
     this.matchesBtn.type = 'button';
-    this.matchesBtn.textContent = 'Matches';
+    this.matchesBtn.textContent = 'Wrong lyrics? (Switch)';
+    this.matchesBtn.title = 'Pick a different lyrics match or search manually for this song';
     this.matchesBtn.addEventListener('click', () => {
       this.closeMoreMenu();
       this.toggleMatchDrawer(!this.matchDrawerOpen);
     });
 
+    this.editBtn = document.createElement('button');
+    this.editBtn.className = 'll-menu-item';
+    this.editBtn.type = 'button';
+    this.editBtn.textContent = 'Edit lyrics';
+    this.editBtn.title = 'Fix lyric typos, pronunciation, translation, or timestamps (Alt+E)';
+    this.editBtn.addEventListener('click', () => {
+      this.closeMoreMenu();
+      this.toggleEditMode(!this.editModeActive);
+    });
+
     this.tapSyncBtn = document.createElement('button');
     this.tapSyncBtn.className = 'll-menu-item';
     this.tapSyncBtn.type = 'button';
-    this.tapSyncBtn.textContent = 'Tap-to-Sync (Space)';
+    this.tapSyncBtn.textContent = 'Tap along (Space)';
+    this.tapSyncBtn.title = 'Press Spacebar as each line starts to re-time the whole song';
     this.tapSyncBtn.addEventListener('click', () => {
       this.closeMoreMenu();
       if (this.tapSyncActive) {
         this.cancelTapSync();
       } else {
+        this.syncPanelOpen = false;
         this.startTapSync();
       }
     });
@@ -2224,16 +2293,28 @@ export class ShadowLyricsOverlay {
     this.refreshBtn.className = 'll-menu-item';
     this.refreshBtn.type = 'button';
     this.refreshBtn.textContent = 'Refresh Lyrics';
+    this.refreshBtn.title = 'Re-fetch and re-translate lyrics for this song';
     this.refreshBtn.addEventListener('click', () => {
       this.closeMoreMenu();
       this.manualCandidates = null;
       this.callbacks.onRefreshSong?.();
     });
 
+    this.collapseBtn = document.createElement('button');
+    this.collapseBtn.className = 'll-menu-item';
+    this.collapseBtn.type = 'button';
+    this.collapseBtn.textContent = 'Collapse overlay';
+    this.collapseBtn.title = 'Shrink the overlay down to a single-line preview';
+    this.collapseBtn.addEventListener('click', () => {
+      this.closeMoreMenu();
+      this.callbacks.onUpdatePrefs({ collapsed: !this.state.prefs.collapsed });
+    });
+
     this.logsBtn = document.createElement('button');
     this.logsBtn.className = 'll-menu-item';
     this.logsBtn.type = 'button';
-    this.logsBtn.textContent = 'Live Pipeline Logs';
+    this.logsBtn.textContent = 'Diagnostic Logs';
+    this.logsBtn.title = 'Show technical lookup and timing events for troubleshooting';
     this.logsBtn.addEventListener('click', () => {
       this.closeMoreMenu();
       this.callbacks.onUpdatePrefs({ showLogs: !this.state.prefs.showLogs });
@@ -2243,6 +2324,7 @@ export class ShadowLyricsOverlay {
     this.practiceBtn.className = 'll-menu-item';
     this.practiceBtn.type = 'button';
     this.practiceBtn.textContent = 'Practice (Loop & Speed)';
+    this.practiceBtn.title = 'Loop a tricky line or chorus and slow down playback speed';
     this.practiceBtn.addEventListener('click', () => {
       this.closeMoreMenu();
       this.togglePracticePanel(!this.practicePanelOpen);
@@ -2252,6 +2334,7 @@ export class ShadowLyricsOverlay {
     this.shortcutsBtn.className = 'll-menu-item';
     this.shortcutsBtn.type = 'button';
     this.shortcutsBtn.textContent = 'Keyboard Shortcuts (Alt)';
+    this.shortcutsBtn.title = 'View all keyboard shortcuts (safe to use on YouTube)';
     this.shortcutsBtn.addEventListener('click', () => {
       this.closeMoreMenu();
       this.shortcutsPanelOpen = !this.shortcutsPanelOpen;
@@ -2263,8 +2346,10 @@ export class ShadowLyricsOverlay {
     this.moreMenuEl.append(
       this.practiceBtn,
       this.matchesBtn,
+      this.editBtn,
       this.tapSyncBtn,
       this.refreshBtn,
+      this.collapseBtn,
       this.logsBtn,
       this.shortcutsBtn
     );
@@ -2306,12 +2391,15 @@ export class ShadowLyricsOverlay {
     this.origBtn = this.makeToggleBtn('Original', () => {
       this.callbacks.onUpdatePrefs({ showOriginal: !this.state.prefs.showOriginal });
     });
+    this.origBtn.title = 'Show or hide the original song lyrics';
     this.pronBtn = this.makeToggleBtn('Pronunciation', () => {
       this.callbacks.onUpdatePrefs({ showPronunciation: !this.state.prefs.showPronunciation });
     });
+    this.pronBtn.title = 'Show or hide pronunciation guide (Pinyin, Romaji, Romanization)';
     this.transBtn = this.makeToggleBtn('Translation', () => {
       this.callbacks.onUpdatePrefs({ showTranslation: !this.state.prefs.showTranslation });
     });
+    this.transBtn.title = 'Show or hide translated meaning under each lyric line';
     this.karaokeBtn = this.makeToggleBtn('Karaoke', () => {
       const nextIsKaraoke = (this.state.prefs.pronunciationStyle ?? 'standard') !== 'karaoke';
       this.callbacks.onUpdatePrefs({
@@ -2322,7 +2410,7 @@ export class ShadowLyricsOverlay {
       );
     });
     this.karaokeBtn.title =
-      'Toggle Karaoke Sing-Along mode: live sweep on pronunciation (or original lyrics when pronunciation is off)';
+      'Sweep-highlight each line in real time as it sings (Alt+K)';
     toggleGroup.append(this.origBtn, this.pronBtn, this.transBtn, this.karaokeBtn);
 
     const rightControls = document.createElement('div');
@@ -2331,6 +2419,7 @@ export class ShadowLyricsOverlay {
     this.langSelect = document.createElement('select');
     this.langSelect.className = 'll-select';
     this.langSelect.setAttribute('aria-label', 'Target translation language');
+    this.langSelect.title = 'Choose the language to translate lyrics into';
     for (const lang of TARGET_LANGUAGES) {
       const opt = document.createElement('option');
       opt.value = lang;
@@ -2341,6 +2430,26 @@ export class ShadowLyricsOverlay {
       this.callbacks.onTargetLanguageChange(this.langSelect.value);
     });
 
+    this.syncToggleBtn = this.makeToggleBtn('Sync', () => {
+      this.syncPanelOpen = !this.syncPanelOpen;
+      this.lastLinesSignature = '';
+      this.update(this.state);
+    });
+    this.syncToggleBtn.title = 'Fix early/late lyrics or gradual speed drift (Alt+[ / Alt+])';
+
+    rightControls.append(this.langSelect, this.syncToggleBtn);
+    this.toolbarEl.append(toggleGroup, rightControls);
+
+    // Tucked Timing Sync Panel (opens from compact Sync button on toolbar)
+    this.syncPanelEl = document.createElement('div');
+    this.syncPanelEl.className = 'll-sync-panel ll-hidden';
+
+    const syncLeft = document.createElement('div');
+    syncLeft.className = 'll-sync-panel-left';
+
+    const syncLbl = document.createElement('span');
+    syncLbl.textContent = 'Timing';
+
     this.offsetGroupEl = document.createElement('div');
     this.offsetGroupEl.className = 'll-offset-group';
 
@@ -2348,7 +2457,7 @@ export class ShadowLyricsOverlay {
     minusBtn.type = 'button';
     minusBtn.className = 'll-offset-btn';
     minusBtn.textContent = '-0.5s';
-    minusBtn.title = 'Shift lyrics earlier by 0.5s';
+    minusBtn.title = 'Make lyrics appear 0.5 seconds earlier (Alt+[)';
     minusBtn.addEventListener('click', () => {
       this.callbacks.onUpdatePrefs({ offsetMs: this.state.prefs.offsetMs - 500 });
     });
@@ -2356,7 +2465,7 @@ export class ShadowLyricsOverlay {
     this.offsetValBtn = document.createElement('button');
     this.offsetValBtn.type = 'button';
     this.offsetValBtn.className = 'll-offset-val';
-    this.offsetValBtn.title = 'Click to reset timing offset to 0.0s';
+    this.offsetValBtn.title = 'Reset timing offset back to 0.0s (Alt+0)';
     this.offsetValBtn.addEventListener('click', () => {
       this.callbacks.onUpdatePrefs({ offsetMs: 0 });
       this.showSyncFeedback('Timing offset reset to 0.0s');
@@ -2366,14 +2475,55 @@ export class ShadowLyricsOverlay {
     plusBtn.type = 'button';
     plusBtn.className = 'll-offset-btn';
     plusBtn.textContent = '+0.5s';
-    plusBtn.title = 'Shift lyrics later by 0.5s';
+    plusBtn.title = 'Make lyrics appear 0.5 seconds later (Alt+])';
     plusBtn.addEventListener('click', () => {
       this.callbacks.onUpdatePrefs({ offsetMs: this.state.prefs.offsetMs + 500 });
     });
 
     this.offsetGroupEl.append(minusBtn, this.offsetValBtn, plusBtn);
-    rightControls.append(this.langSelect, this.offsetGroupEl);
-    this.toolbarEl.append(toggleGroup, rightControls);
+
+    this.syncTapBtn = document.createElement('button');
+    this.syncTapBtn.type = 'button';
+    this.syncTapBtn.className = 'll-practice-btn';
+    this.syncTapBtn.textContent = 'Tap along';
+    this.syncTapBtn.title = 'Press Spacebar as each line begins to re-time the whole song';
+    this.syncTapBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.syncPanelOpen = false;
+      this.startTapSync();
+    });
+
+    this.syncUndoBtn = document.createElement('button');
+    this.syncUndoBtn.type = 'button';
+    this.syncUndoBtn.className = 'll-practice-btn ll-hidden';
+    this.syncUndoBtn.textContent = 'Undo drift';
+    this.syncUndoBtn.title = 'Revert the last 2-point drift speed calibration';
+    this.syncUndoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.undoDriftCalibration();
+    });
+
+    this.syncHintEl = document.createElement('span');
+    this.syncHintEl.className = 'll-sync-panel-hint';
+    this.syncHintEl.textContent =
+      'Click "Match now" on the singing line — click a later line too if it drifts';
+
+    syncLeft.append(syncLbl, this.offsetGroupEl, this.syncTapBtn, this.syncUndoBtn, this.syncHintEl);
+
+    const syncDoneBtn = document.createElement('button');
+    syncDoneBtn.type = 'button';
+    syncDoneBtn.className = 'll-icon-btn';
+    syncDoneBtn.style.height = '22px';
+    syncDoneBtn.style.fontSize = '10.5px';
+    syncDoneBtn.textContent = 'Done';
+    syncDoneBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.syncPanelOpen = false;
+      this.lastLinesSignature = '';
+      this.update(this.state);
+    });
+
+    this.syncPanelEl.append(syncLeft, syncDoneBtn);
 
     // Inline Match Switcher Drawer
     this.drawerEl = document.createElement('div');
@@ -2456,42 +2606,6 @@ export class ShadowLyricsOverlay {
       this.callbacks.onUpdatePrefs({ opacity: v });
     });
     opGroup.append(opLbl, this.opacityInputEl, this.opacityValEl);
-
-    const styleGroup = document.createElement('div');
-    styleGroup.className = 'll-style-group';
-    const styleLbl = document.createElement('span');
-    styleLbl.textContent = 'Style';
-    const segGroup = document.createElement('div');
-    segGroup.className = 'll-seg-group';
-    segGroup.setAttribute('role', 'group');
-    segGroup.setAttribute('aria-label', 'Pronunciation style');
-
-    this.styleStandardBtn = document.createElement('button');
-    this.styleStandardBtn.type = 'button';
-    this.styleStandardBtn.className = 'll-seg-btn';
-    this.styleStandardBtn.textContent = 'Standard';
-    this.styleStandardBtn.title =
-      'Standard singable romanization (tone-marked Pinyin, Jyutping, Hepburn Romaji, Revised Korean)';
-    this.styleStandardBtn.dataset.active = 'true';
-    this.styleStandardBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.callbacks.onUpdatePrefs({ pronunciationStyle: 'standard' });
-    });
-
-    this.styleKaraokeBtn = document.createElement('button');
-    this.styleKaraokeBtn.type = 'button';
-    this.styleKaraokeBtn.className = 'll-seg-btn';
-    this.styleKaraokeBtn.textContent = 'Karaoke';
-    this.styleKaraokeBtn.title =
-      'Karaoke Sing-Along mode: syllable-paced Latin pronunciation with live line sweep';
-    this.styleKaraokeBtn.dataset.active = 'false';
-    this.styleKaraokeBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.callbacks.onUpdatePrefs({ pronunciationStyle: 'karaoke' });
-    });
-
-    segGroup.append(this.styleStandardBtn, this.styleKaraokeBtn);
-    styleGroup.append(styleLbl, segGroup);
 
     const motionGroup = document.createElement('div');
     motionGroup.className = 'll-style-group';
@@ -2588,7 +2702,19 @@ export class ShadowLyricsOverlay {
     autoHideText.textContent = 'Auto-hide controls';
     autoHideLabel.append(this.autoHideCheckboxEl, autoHideText);
 
-    this.displayPanelEl.append(fontGroup, opGroup, styleGroup, motionGroup, toneGroup, autoHideLabel);
+    this.displayHintEl = document.createElement('div');
+    this.displayHintEl.className = 'll-display-hint';
+    this.displayHintEl.textContent =
+      'Glide: smooth scrolling without text jumping · Calm: low-glare warm highlight';
+
+    this.displayPanelEl.append(
+      fontGroup,
+      opGroup,
+      motionGroup,
+      toneGroup,
+      autoHideLabel,
+      this.displayHintEl
+    );
 
     // Inline Edit Lyrics Banner
     this.editBannerEl = document.createElement('div');
@@ -2706,7 +2832,7 @@ export class ShadowLyricsOverlay {
     logsHead.className = 'll-logs-head';
     const logsTitle = document.createElement('span');
     logsTitle.className = 'll-logs-title';
-    logsTitle.textContent = 'Under the Hood · Live Pipeline Logs';
+    logsTitle.textContent = 'LyricLens · Diagnostic Logs';
     const logsActions = document.createElement('div');
     logsActions.className = 'll-logs-actions';
 
@@ -2852,8 +2978,8 @@ export class ShadowLyricsOverlay {
     this.practiceSetABtn = document.createElement('button');
     this.practiceSetABtn.type = 'button';
     this.practiceSetABtn.className = 'll-practice-btn';
-    this.practiceSetABtn.textContent = 'Set A';
-    this.practiceSetABtn.title = 'Mark the current line as section loop start (A)';
+    this.practiceSetABtn.textContent = 'Loop start';
+    this.practiceSetABtn.title = 'Mark the currently singing line as the start of a loop section';
     this.practiceSetABtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const idx = this.getCurrentLineIndex();
@@ -2868,15 +2994,15 @@ export class ShadowLyricsOverlay {
         this.renderPracticeControls(
           computeLoopBounds(this.state.lines, this.practiceLoop, this.state.prefs.offsetMs)
         );
-        this.showSyncFeedback(`Loop start A set to line ${idx + 1} — play to chorus end and click Set B`);
+        this.showSyncFeedback(`Loop start set to line ${idx + 1} — play to chorus end and click Loop end`);
       }
     });
 
     this.practiceSetBBtn = document.createElement('button');
     this.practiceSetBBtn.type = 'button';
     this.practiceSetBBtn.className = 'll-practice-btn';
-    this.practiceSetBBtn.textContent = 'Set B';
-    this.practiceSetBBtn.title = 'Mark the current line as section loop end (B) and start looping';
+    this.practiceSetBBtn.textContent = 'Loop end';
+    this.practiceSetBBtn.title = 'Mark the currently singing line as the end of the loop and start repeating';
     this.practiceSetBBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const idx = this.getCurrentLineIndex();
@@ -2975,6 +3101,7 @@ export class ShadowLyricsOverlay {
       this.headerEl,
       this.moreMenuEl,
       this.toolbarEl,
+      this.syncPanelEl,
       this.displayPanelEl,
       this.practicePanelEl,
       this.practiceStripEl,
@@ -3005,16 +3132,39 @@ export class ShadowLyricsOverlay {
     });
     this.containerEl.addEventListener('pointerleave', () => {
       this.isPointerInside = false;
+      if (this.hoverHintText) {
+        this.hoverHintText = '';
+        this.renderFooter();
+      }
       this.updateChromeAutoHide();
     });
-    this.containerEl.addEventListener('focusin', () => {
+    const updateHoverHintFromTarget = (rawTarget: EventTarget | null) => {
+      const el =
+        rawTarget instanceof HTMLElement
+          ? rawTarget.closest<HTMLElement>('[data-hint], button[title], select[title], label[title]')
+          : null;
+      const nextHint = el ? (el.dataset.hint || el.getAttribute('title') || '') : '';
+      if (nextHint !== this.hoverHintText) {
+        this.hoverHintText = nextHint;
+        this.renderFooter();
+      }
+    };
+    this.containerEl.addEventListener('pointerover', (e) => {
+      updateHoverHintFromTarget(e.target);
+    });
+    this.containerEl.addEventListener('focusin', (e) => {
       this.isPointerInside = true;
+      updateHoverHintFromTarget(e.target);
       this.updateChromeAutoHide();
     });
     this.containerEl.addEventListener('focusout', () => {
       window.setTimeout(() => {
         if (!this.containerEl.matches(':hover') && !this.shadowRoot.activeElement) {
           this.isPointerInside = false;
+          if (this.hoverHintText) {
+            this.hoverHintText = '';
+            this.renderFooter();
+          }
           this.updateChromeAutoHide();
         }
       }, 60);
@@ -3256,6 +3406,77 @@ export class ShadowLyricsOverlay {
     );
   }
 
+  private handleSmartSyncLine(lineIndex: number, line: AnnotatedLine): void {
+    const trackKey = this.state.track?.cacheKey || this.state.track?.videoId || 'current';
+    const actualTimeMs = this.state.currentTimeMs;
+
+    if (
+      this.syncAnchorA &&
+      this.syncAnchorA.trackKey === trackKey &&
+      this.callbacks.onSaveCustomTimings
+    ) {
+      const warp = computeTwoPointDriftWarp(this.state.lines, this.syncAnchorA.point, {
+        lineIndex,
+        lineStartMs: line.startTimeMs,
+        actualTimeMs,
+      });
+
+      if (warp.appliedWarp && warp.updatedLines) {
+        this.driftUndoSnapshot = {
+          trackKey,
+          lines: this.state.lines.map((l) => ({ ...l })),
+          prevOffsetMs: this.state.prefs.offsetMs,
+        };
+        this.syncAnchorA = null;
+        this.callbacks.onSaveCustomTimings(warp.updatedLines, {
+          resetOffset: true,
+          reason: 'drift-sync',
+        });
+        const sign = warp.driftPct > 0 ? '+' : '';
+        this.showSyncFeedback(
+          `Drift fixed (${sign}${warp.driftPct.toFixed(1)}% tempo) · saved (Undo in Sync)`
+        );
+        this.lastLinesSignature = '';
+        this.update(this.state);
+        return;
+      }
+    }
+
+    const lockedOffsetMs = Math.round(line.startTimeMs - actualTimeMs);
+    this.syncAnchorA = {
+      trackKey,
+      point: {
+        lineIndex,
+        lineStartMs: line.startTimeMs,
+        actualTimeMs,
+      },
+    };
+    this.callbacks.onUpdatePrefs({ offsetMs: lockedOffsetMs });
+    const sec = lockedOffsetMs / 1000;
+    const formatted = `${sec > 0 ? '+' : ''}${sec.toFixed(1)}s`;
+    this.showSyncFeedback(
+      `Synced (${formatted}) · if it drifts later, click "Fix drift here" on a later line`
+    );
+    this.lastLinesSignature = '';
+    this.update(this.state);
+  }
+
+  private undoDriftCalibration(): void {
+    const trackKey = this.state.track?.cacheKey || this.state.track?.videoId || 'current';
+    if (!this.driftUndoSnapshot || this.driftUndoSnapshot.trackKey !== trackKey) return;
+    const snap = this.driftUndoSnapshot;
+    this.driftUndoSnapshot = null;
+    this.syncAnchorA = null;
+    this.callbacks.onSaveCustomTimings?.(snap.lines, {
+      resetOffset: false,
+      reason: 'drift-sync',
+    });
+    this.callbacks.onUpdatePrefs({ offsetMs: snap.prevOffsetMs });
+    this.showSyncFeedback('Reverted 2-point drift calibration');
+    this.lastLinesSignature = '';
+    this.update(this.state);
+  }
+
   private applyPlaybackRate(rate: number): void {
     if (!this.callbacks.onSetPlaybackRate) return;
     this.callbacks.onSetPlaybackRate(rate);
@@ -3297,10 +3518,10 @@ export class ShadowLyricsOverlay {
       const repeatSuffix = this.loopRepeatCount > 0 ? ` · ${this.loopRepeatCount}×` : '';
       this.practiceStatusEl.textContent = `Looping ${rangeLabel} (${formatTimestamp(loopBounds.startMs)} – ${formatTimestamp(loopBounds.endMs)})${repeatSuffix} · Speed ${formatPlaybackRate(rate)}`;
     } else if (this.practicePendingStartIndex !== null) {
-      this.practiceStatusEl.textContent = `Start A set at line ${this.practicePendingStartIndex + 1} — click Set B (or hover any line → B) to loop that section.`;
+      this.practiceStatusEl.textContent = `Loop start set at line ${this.practicePendingStartIndex + 1} — click Loop end (or hover a line → Loop to here) to repeat that section.`;
     } else {
       this.practiceStatusEl.textContent =
-        'Hover any lyric line and click ↻ Loop, or press Alt+P to loop the active line.';
+        'Hover any lyric line and click ↻ Loop, or press Alt+P to repeat the current line.';
     }
 
     const menuBadges: string[] = [];
@@ -3348,6 +3569,7 @@ export class ShadowLyricsOverlay {
     const isSubtitleBar = this.state.prefs.viewMode === 'subtitle';
     const hasOpenPanel =
       this.displayPanelOpen ||
+      this.syncPanelOpen ||
       this.practicePanelOpen ||
       this.shortcutsPanelOpen ||
       this.moreMenuOpen ||
@@ -3942,19 +4164,23 @@ export class ShadowLyricsOverlay {
     if (this.syncFeedbackText) {
       leftHint.className = 'll-footer-status';
       leftHint.textContent = this.syncFeedbackText;
+    } else if (this.hoverHintText) {
+      leftHint.className = 'll-footer-hover';
+      leftHint.textContent = this.hoverHintText;
     } else {
       leftHint.textContent =
         mode === 'lrc'
-          ? 'Click word for meaning · Click row to seek · Hover for Sync here'
-          : 'Vocal-EQ 5.5s WAV · Synced to player clock · Toggle Logs to inspect';
+          ? 'Click any word for meaning · Click a line to jump · Hover any button for help'
+          : 'Listening to tab audio · Lyrics appear live as vocals are heard';
     }
     const rightHint = document.createElement('span');
     rightHint.style.fontFamily = '"JetBrains Mono", ui-monospace, monospace';
     rightHint.style.fontVariantNumeric = 'tabular-nums';
+    rightHint.style.flexShrink = '0';
     rightHint.textContent =
       mode === 'lrc'
         ? `${formatTimestamp(currentTimeMs)} · ${lines.length} lines`
-        : `${formatTimestamp(currentTimeMs)} · ${lines.length} lines captured`;
+        : `${formatTimestamp(currentTimeMs)} · ${lines.length} lines`;
     this.footerEl.append(leftHint, rightHint);
   }
 
@@ -4195,6 +4421,7 @@ export class ShadowLyricsOverlay {
       this.bodyEl.style.minHeight = '';
       this.bodyEl.style.overflowY = '';
     }
+    this.syncTrackFocalPadding();
   }
 
   private async handleCopy(format: ExportFormat): Promise<void> {
@@ -4252,6 +4479,9 @@ export class ShadowLyricsOverlay {
     }
     if (track?.videoId && prevVideoId && track.videoId !== prevVideoId) {
       this.manualCandidates = null;
+      this.syncAnchorA = null;
+      this.driftUndoSnapshot = null;
+      this.dismissedMismatchTrackKey = '';
       this.drawerInputEl.value = nextState.searchQueryHint || '';
       if (this.editModeActive) {
         this.editModeActive = false;
@@ -4296,14 +4526,15 @@ export class ShadowLyricsOverlay {
 
     const isSubtitleBar = prefs.viewMode === 'subtitle';
     this.containerEl.classList.toggle('ll-subtitle-mode', isSubtitleBar);
-    this.barModeBtn.textContent = isSubtitleBar ? 'Card' : 'Bar';
+    this.barModeBtn.textContent = isSubtitleBar ? 'Full' : 'Subtitle';
+    this.barModeBtn.title = isSubtitleBar
+      ? 'Return to full scrollable lyrics view (Alt+B)'
+      : 'Switch to a compact bottom subtitle bar (Alt+B)';
     this.barModeBtn.dataset.active = String(isSubtitleBar);
 
     const pronStyle = prefs.pronunciationStyle ?? 'standard';
     const isKaraoke = pronStyle === 'karaoke';
     this.containerEl.classList.toggle('ll-karaoke-mode', isKaraoke);
-    this.styleStandardBtn.dataset.active = String(!isKaraoke);
-    this.styleKaraokeBtn.dataset.active = String(isKaraoke);
     this.karaokeBtn.dataset.active = String(isKaraoke);
 
     const transitionStyle: LyricTransitionStyle = prefs.transitionStyle ?? 'glide';
@@ -4319,6 +4550,17 @@ export class ShadowLyricsOverlay {
     this.containerEl.classList.toggle('ll-calm-highlight', isCalmHighlight);
     this.toneCalmBtn.dataset.active = String(isCalmHighlight);
     this.toneAmberBtn.dataset.active = String(!isCalmHighlight);
+
+    const motionExplain =
+      transitionStyle === 'focus'
+        ? 'Focus: 2 fixed lines only (no scrolling)'
+        : transitionStyle === 'classic'
+          ? 'Classic: larger active font in list view'
+          : 'Glide: smooth scrolling without text jumping';
+    const toneExplain = isCalmHighlight
+      ? 'Calm: low-glare warm highlight'
+      : 'Amber: bright amber highlight box';
+    this.displayHintEl.textContent = `${motionExplain} · ${toneExplain}`;
 
     // Position & saved custom dimensions (skip overwriting while live dragging/resizing)
     if (!this.isDragging && !this.isResizing && !isSubtitleBar) {
@@ -4339,12 +4581,12 @@ export class ShadowLyricsOverlay {
     if (mode === 'live') {
       metaParts.push(
         liveStatus === 'listening'
-          ? 'Live Vocal Capture'
+          ? 'Tab Audio'
           : liveStatus === 'reconnecting'
             ? 'Reconnecting'
             : liveStatus === 'connecting'
               ? 'Connecting Audio'
-              : 'Live Mode'
+              : 'Audio Listen'
       );
     } else if (track?.isInstrumental) {
       metaParts.push('Instrumental');
@@ -4377,7 +4619,8 @@ export class ShadowLyricsOverlay {
       );
     this.matchesBtn.classList.toggle('ll-hidden', !showMatchTools || isSubtitleBar);
     const candCount = (this.manualCandidates ?? candidates ?? []).length;
-    this.matchesBtn.textContent = candCount > 0 ? `Matches (${candCount})` : 'Matches';
+    this.matchesBtn.textContent =
+      candCount > 0 ? `Wrong lyrics? (${candCount})` : 'Wrong lyrics? (Switch)';
     this.matchesBtn.dataset.active = String(this.matchDrawerOpen);
 
     this.refreshBtn.classList.toggle(
@@ -4387,13 +4630,16 @@ export class ShadowLyricsOverlay {
     const canEdit = mode === 'lrc' && lines.length > 0 && Boolean(this.callbacks.onSaveCustomTimings);
     this.editBtn.classList.toggle('ll-hidden', !canEdit || isSubtitleBar);
     this.editBtn.dataset.active = String(this.editModeActive);
+    this.editBtn.textContent = this.editModeActive ? 'Edit lyrics · On' : 'Edit lyrics';
     this.tapSyncBtn.classList.toggle('ll-hidden', !canEdit || isSubtitleBar);
     this.tapSyncBtn.dataset.active = String(this.tapSyncActive);
-    this.logsBtn.textContent = prefs.showLogs ? 'Live Pipeline Logs · On' : 'Live Pipeline Logs';
+    this.syncTapBtn.classList.toggle('ll-hidden', !canEdit);
+    this.logsBtn.textContent = prefs.showLogs ? 'Diagnostic Logs · On' : 'Diagnostic Logs';
     const isPracticeHighlight =
       Boolean(loopBounds) || Math.abs((nextState.playbackRate ?? 1) - 1) > 0.02;
     this.moreBtn.dataset.hasActive = String(
       Boolean(prefs.showLogs) ||
+        this.editModeActive ||
         this.tapSyncActive ||
         this.matchDrawerOpen ||
         this.practicePanelOpen ||
@@ -4405,8 +4651,12 @@ export class ShadowLyricsOverlay {
     // Collapse / Subtitle Bar state
     this.containerEl.classList.toggle('ll-collapsed', prefs.collapsed && !isSubtitleBar);
     this.collapseBtn.classList.toggle('ll-hidden', isSubtitleBar);
-    this.collapseBtn.textContent = prefs.collapsed ? 'Expand' : 'Collapse';
+    this.collapseBtn.textContent = prefs.collapsed ? 'Expand overlay' : 'Collapse overlay';
     this.toolbarEl.classList.toggle('ll-hidden', compactView);
+    this.syncPanelEl.classList.toggle(
+      'll-hidden',
+      compactView || mode !== 'lrc' || !this.syncPanelOpen
+    );
     this.displayPanelEl.classList.toggle('ll-hidden', !this.displayPanelOpen || (prefs.collapsed && !isSubtitleBar));
     this.editBannerEl.classList.toggle('ll-hidden', compactView || !this.editModeActive);
     this.drawerEl.classList.toggle('ll-hidden', compactView || !this.matchDrawerOpen);
@@ -4428,10 +4678,26 @@ export class ShadowLyricsOverlay {
       this.langSelect.value = prefs.targetLanguage;
     }
 
-    // Timing offset controls (visible in Synced LRC mode)
-    this.offsetGroupEl.classList.toggle('ll-hidden', mode !== 'lrc');
+    // Compact Sync toggle + tucked Timing Sync offset readout (visible in Synced LRC mode)
     const sec = prefs.offsetMs / 1000;
-    this.offsetValBtn.textContent = `${sec > 0 ? '+' : ''}${sec.toFixed(1)}s`;
+    const formattedOffset = `${sec > 0 ? '+' : ''}${sec.toFixed(1)}s`;
+    const activeTrackKey = track?.cacheKey || track?.videoId || 'current';
+    const hasActiveAnchor = Boolean(
+      this.syncAnchorA && this.syncAnchorA.trackKey === activeTrackKey
+    );
+    const hasDriftUndo = Boolean(
+      this.driftUndoSnapshot && this.driftUndoSnapshot.trackKey === activeTrackKey
+    );
+    this.syncToggleBtn.classList.toggle('ll-hidden', mode !== 'lrc');
+    this.syncToggleBtn.textContent = prefs.offsetMs !== 0 ? formattedOffset : 'Sync';
+    this.syncToggleBtn.dataset.active = String(
+      this.syncPanelOpen || prefs.offsetMs !== 0 || hasActiveAnchor
+    );
+    this.offsetValBtn.textContent = formattedOffset;
+    this.syncUndoBtn.classList.toggle('ll-hidden', !hasDriftUndo);
+    this.syncHintEl.textContent = hasActiveAnchor && this.syncAnchorA
+      ? `Anchor 1 set (Line ${this.syncAnchorA.point.lineIndex + 1}) · click "Fix drift here" on a later line if timing drifts`
+      : 'Click "Match now" on the singing line — click a later line too if it drifts';
 
     // Active line index
     const activeIndex =
@@ -4646,12 +4912,30 @@ export class ShadowLyricsOverlay {
       return;
     }
 
+    const mismatchInfo =
+      mode === 'lrc'
+        ? analyzeTimingMismatch({
+            videoDurationSec: nextState.videoDurationSec,
+            trackDurationSec: track?.durationSec,
+            lines,
+            isTimingEstimated: track?.isTimingEstimated,
+            offsetMs: prefs.offsetMs,
+          })
+        : { hasMismatch: false, kind: 'none' as const, deltaSec: 0, message: '' };
+    const mismatchSig =
+      mismatchInfo.hasMismatch && this.dismissedMismatchTrackKey !== activeTrackKey
+        ? `mm:${mismatchInfo.kind}:${mismatchInfo.deltaSec}`
+        : 'mm:none';
+
     // Check if full line list DOM needs rebuild or only active highlight update
     const signature = [
       mode,
       useFocusStage ? `focus:${activeIndex}` : transitionStyle,
       this.tapSyncActive ? `tap:${this.tapSyncCursor}` : 'notap',
       this.editModeActive ? `edit:${this.editingLineId ?? 'none'}` : 'noedit',
+      this.syncPanelOpen ? 'syncpanel' : 'nosyncpanel',
+      hasActiveAnchor && this.syncAnchorA ? `anchor:${this.syncAnchorA.point.lineIndex}` : 'noanchor',
+      mismatchSig,
       loopBounds ? `loop:${loopBounds.startIndex}-${loopBounds.endIndex}` : 'noloop',
       track?.isTimingEstimated ? 'est' : 'synced',
       isLoading ? `busy:${loadingLabel ?? ''}` : 'idle',
@@ -4660,7 +4944,7 @@ export class ShadowLyricsOverlay {
       prefs.showPronunciation,
       prefs.showTranslation,
       pronStyle,
-      interimText,
+      useFocusStage ? interimText : '',
       lines
         .map(
           (l) =>
@@ -4670,9 +4954,15 @@ export class ShadowLyricsOverlay {
     ].join('::');
 
     if (signature !== this.lastLinesSignature) {
+      const sameTrack =
+        Boolean(this.lastRenderedTrackKey) &&
+        this.lastRenderedTrackKey === activeTrackKey &&
+        Boolean(this.linesTrackEl);
       this.lastLinesSignature = signature;
       if (useFocusStage) {
         this.cancelSmoothScroll();
+        this.linesTrackEl = null;
+        this.interimEl = null;
         this.renderFocusStage(
           lines,
           activeIndex,
@@ -4686,18 +4976,25 @@ export class ShadowLyricsOverlay {
           activeIndex,
           interimText,
           isLoading ? loadingLabel : undefined,
-          !isLoading && error ? error : undefined
+          !isLoading && error ? error : undefined,
+          sameTrack
         );
+        this.lastRenderedTrackKey = activeTrackKey;
         if (!this.editingLineId) {
-          this.scrollToActiveLine(activeIndex, Boolean(interimText), true);
+          this.scrollToActiveLine(activeIndex, Boolean(interimText), !sameTrack);
         }
       }
       this.lastActiveIndex = activeIndex;
-    } else if (!useFocusStage && activeIndex !== this.lastActiveIndex) {
-      this.updateActiveClasses(activeIndex);
-      this.lastActiveIndex = activeIndex;
-      if (!this.editingLineId) {
-        this.scrollToActiveLine(activeIndex, Boolean(interimText), false);
+    } else if (!useFocusStage) {
+      const interimChanged = this.updateInterimBox(interimText);
+      if (activeIndex !== this.lastActiveIndex) {
+        this.updateActiveClasses(activeIndex);
+        this.lastActiveIndex = activeIndex;
+        if (!this.editingLineId) {
+          this.scrollToActiveLine(activeIndex, Boolean(interimText), false);
+        }
+      } else if (interimChanged && Boolean(interimText) && !this.editingLineId) {
+        this.scrollToActiveLine(activeIndex, true, false);
       }
     }
 
@@ -4981,34 +5278,30 @@ export class ShadowLyricsOverlay {
         rightCluster.appendChild(loopBtn);
       }
 
-      if (mode === 'lrc' && this.callbacks.onSaveCustomTimings) {
-        const editRowBtn = document.createElement('button');
-        editRowBtn.type = 'button';
-        editRowBtn.className = 'll-sync-btn';
-        editRowBtn.textContent = 'Edit';
-        editRowBtn.title = 'Fix this line text, pronunciation, translation, or timestamp';
-        editRowBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.toggleEditMode(true, currentLine.id);
-        });
-        rightCluster.appendChild(editRowBtn);
-      }
-
-      if (mode === 'lrc') {
+      const focusTrackKey = this.state.track?.cacheKey || this.state.track?.videoId || 'current';
+      const focusAnchor =
+        this.syncAnchorA && this.syncAnchorA.trackKey === focusTrackKey
+          ? this.syncAnchorA.point
+          : null;
+      if (
+        mode === 'lrc' &&
+        (this.syncPanelOpen || this.state.track?.isTimingEstimated || Boolean(focusAnchor))
+      ) {
+        const canFixDriftHere = Boolean(
+          focusAnchor &&
+            this.callbacks.onSaveCustomTimings &&
+            Math.abs(currentLine.startTimeMs - focusAnchor.lineStartMs) >= 15_000
+        );
         const syncBtn = document.createElement('button');
         syncBtn.type = 'button';
         syncBtn.className = 'll-sync-btn';
-        syncBtn.textContent = 'Sync here';
-        syncBtn.title = 'Lock this lyric line to the exact current playback time';
+        syncBtn.textContent = canFixDriftHere ? 'Fix drift here' : 'Match now';
+        syncBtn.title = canFixDriftHere
+          ? 'Auto-fix speed drift between Anchor 1 and this line'
+          : 'Align this lyric line to the current playback time (click a later line too to fix drift)';
         syncBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          const lockedOffsetMs = Math.round(currentLine.startTimeMs - this.state.currentTimeMs);
-          this.callbacks.onUpdatePrefs({ offsetMs: lockedOffsetMs });
-          const sec = lockedOffsetMs / 1000;
-          const formatted = `${sec > 0 ? '+' : ''}${sec.toFixed(1)}s`;
-          this.showSyncFeedback(
-            `Synced to ${formatTimestamp(this.state.currentTimeMs)} · offset ${formatted} saved`
-          );
+          this.handleSmartSyncLine(focusIdx, currentLine);
         });
         rightCluster.appendChild(syncBtn);
       }
@@ -5054,6 +5347,8 @@ export class ShadowLyricsOverlay {
     // Slot 2: Calm Up Next Preview (or live interim caption)
     const nextBox = document.createElement('div');
     nextBox.className = 'll-focus-next';
+    const nextInner = document.createElement('div');
+    nextInner.className = 'll-focus-next-inner';
 
     if (interimText) {
       const tagRow = document.createElement('div');
@@ -5065,7 +5360,7 @@ export class ShadowLyricsOverlay {
       const txt = document.createElement('div');
       txt.className = 'll-original';
       txt.textContent = interimText;
-      nextBox.append(tagRow, txt);
+      nextInner.append(tagRow, txt);
     } else if (nextLine) {
       const tagRow = document.createElement('div');
       tagRow.className = 'll-focus-tag-row';
@@ -5076,7 +5371,7 @@ export class ShadowLyricsOverlay {
       ts.className = 'll-time-seek';
       ts.textContent = formatTimestamp(nextLine.startTimeMs);
       tagRow.append(tag, ts);
-      nextBox.appendChild(tagRow);
+      nextInner.appendChild(tagRow);
 
       const hasNextAnnotated =
         (prefs.showPronunciation && Boolean(nextLine.pronunciation)) ||
@@ -5086,7 +5381,7 @@ export class ShadowLyricsOverlay {
         const orig = document.createElement('div');
         orig.className = 'll-original';
         orig.textContent = nextLine.original;
-        nextBox.appendChild(orig);
+        nextInner.appendChild(orig);
       }
       if (prefs.showPronunciation && nextLine.pronunciation) {
         const formattedPron = this.formatPronunciation(nextLine.pronunciation);
@@ -5094,14 +5389,14 @@ export class ShadowLyricsOverlay {
           const pron = document.createElement('div');
           pron.className = 'll-pronunciation';
           pron.textContent = formattedPron;
-          nextBox.appendChild(pron);
+          nextInner.appendChild(pron);
         }
       }
       if (prefs.showTranslation && nextLine.translation) {
         const trans = document.createElement('div');
         trans.className = 'll-translation';
         trans.textContent = nextLine.translation;
-        nextBox.appendChild(trans);
+        nextInner.appendChild(trans);
       }
 
       if (mode === 'lrc' && this.callbacks.onSeekToMs) {
@@ -5116,9 +5411,10 @@ export class ShadowLyricsOverlay {
       const tag = document.createElement('span');
       tag.className = 'll-focus-tag';
       tag.textContent = 'End of lyrics';
-      nextBox.appendChild(tag);
+      nextInner.appendChild(tag);
     }
 
+    nextBox.appendChild(nextInner);
     stage.append(currentBox, divider, nextBox);
     this.bodyEl.appendChild(stage);
   }
@@ -5128,10 +5424,19 @@ export class ShadowLyricsOverlay {
     activeIndex: number,
     interimText: string,
     busyLabel?: string,
-    errorBanner?: string
+    errorBanner?: string,
+    preserveScroll = false
   ): void {
     const { prefs, mode, track } = this.state;
+    const prevScrollTop = preserveScroll ? this.bodyEl.scrollTop : 0;
+    if (!preserveScroll) {
+      this.cancelSmoothScroll();
+    } else if (this.linesTrackEl) {
+      this.linesTrackEl.style.transform = '';
+    }
     this.bodyEl.textContent = '';
+    this.linesTrackEl = null;
+    this.interimEl = null;
 
     if (busyLabel) {
       const banner = document.createElement('div');
@@ -5160,7 +5465,7 @@ export class ShadowLyricsOverlay {
 
       const estText = document.createElement('span');
       estText.textContent =
-        'Plain native lyrics (no timestamps on LRCLIB) · Hover any line and click "Sync here", or use Live Listening.';
+        'Untimed lyrics · Click "Match now" on the line playing to align timing, or use Live Listening.';
       est.appendChild(estText);
 
       if (this.callbacks.onStartLiveMode) {
@@ -5178,10 +5483,91 @@ export class ShadowLyricsOverlay {
       }
 
       this.bodyEl.appendChild(est);
+    } else if (mode === 'lrc') {
+      const activeTrackKey = track?.cacheKey || track?.videoId || 'current';
+      const mismatch = analyzeTimingMismatch({
+        videoDurationSec: this.state.videoDurationSec,
+        trackDurationSec: track?.durationSec,
+        lines,
+        isTimingEstimated: track?.isTimingEstimated,
+        offsetMs: prefs.offsetMs,
+      });
+      if (mismatch.hasMismatch && this.dismissedMismatchTrackKey !== activeTrackKey) {
+        const nudge = document.createElement('div');
+        nudge.className = 'll-notice-banner';
+        nudge.style.display = 'flex';
+        nudge.style.alignItems = 'center';
+        nudge.style.justifyContent = 'space-between';
+        nudge.style.gap = '8px';
+
+        const nudgeText = document.createElement('span');
+        nudgeText.textContent = mismatch.message;
+        nudge.appendChild(nudgeText);
+
+        const nudgeActions = document.createElement('div');
+        nudgeActions.style.display = 'flex';
+        nudgeActions.style.alignItems = 'center';
+        nudgeActions.style.gap = '5px';
+        nudgeActions.style.flexShrink = '0';
+
+        const openSyncBtn = document.createElement('button');
+        openSyncBtn.type = 'button';
+        openSyncBtn.className = 'll-btn-primary';
+        openSyncBtn.style.height = '24px';
+        openSyncBtn.style.fontSize = '10.5px';
+        openSyncBtn.style.padding = '0 8px';
+        openSyncBtn.textContent = 'Sync';
+        openSyncBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.syncPanelOpen = true;
+          this.lastLinesSignature = '';
+          this.update(this.state);
+        });
+        nudgeActions.appendChild(openSyncBtn);
+
+        if (this.callbacks.onSelectCandidate || this.callbacks.onManualSearchLrclib) {
+          const switchBtn = document.createElement('button');
+          switchBtn.type = 'button';
+          switchBtn.className = 'll-btn-secondary';
+          switchBtn.style.height = '24px';
+          switchBtn.style.fontSize = '10.5px';
+          switchBtn.style.padding = '0 8px';
+          switchBtn.textContent = 'Switch Match';
+          switchBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.toggleMatchDrawer(true);
+          });
+          nudgeActions.appendChild(switchBtn);
+        }
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'll-icon-btn';
+        dismissBtn.style.height = '24px';
+        dismissBtn.style.padding = '0 6px';
+        dismissBtn.textContent = '×';
+        dismissBtn.title = 'Dismiss timing notice for this song';
+        dismissBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.dismissedMismatchTrackKey = activeTrackKey;
+          this.lastLinesSignature = '';
+          this.update(this.state);
+        });
+        nudgeActions.appendChild(dismissBtn);
+
+        nudge.appendChild(nudgeActions);
+        this.bodyEl.appendChild(nudge);
+      }
     }
 
     const activeLoopBounds =
       mode === 'lrc' ? computeLoopBounds(lines, this.practiceLoop, prefs.offsetMs) : null;
+
+    const trackEl = document.createElement('div');
+    trackEl.className = 'll-lines-track';
+    this.linesTrackEl = trackEl;
+    this.bodyEl.appendChild(trackEl);
+    this.syncTrackFocalPadding();
 
     lines.forEach((line, idx) => {
       const row = document.createElement('div');
@@ -5201,7 +5587,7 @@ export class ShadowLyricsOverlay {
         row.classList.add('ll-editing');
         const editor = this.buildInlineLineEditor(line, idx);
         row.appendChild(editor);
-        this.bodyEl.appendChild(row);
+        trackEl.appendChild(row);
         return;
       }
 
@@ -5228,6 +5614,7 @@ export class ShadowLyricsOverlay {
         row.classList.add('ll-clickable');
         row.title = `Click row to seek · Click any word for meaning`;
         row.addEventListener('click', () => {
+          this.userManualScrollUntil = 0;
           const targetPlayerMs = Math.max(0, line.startTimeMs - this.state.prefs.offsetMs);
           this.callbacks.onSeekToMs?.(targetPlayerMs);
         });
@@ -5289,8 +5676,8 @@ export class ShadowLyricsOverlay {
           loopBtn.dataset.active = String(isInLoop);
           loopBtn.textContent = isInLoop ? '↻ On' : '↻ Loop';
           loopBtn.title = isInLoop
-            ? 'Stop looping this line/section'
-            : 'Loop this line (hover another line and click → B for a chorus section)';
+            ? 'Stop looping this line or section (Alt+P)'
+            : 'Repeat this line for practice (hover another line and click Loop to here for a chorus)';
           loopBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             this.toggleLineLoop(idx);
@@ -5305,8 +5692,8 @@ export class ShadowLyricsOverlay {
             const toBBtn = document.createElement('button');
             toBBtn.type = 'button';
             toBBtn.className = 'll-sync-btn';
-            toBBtn.textContent = '→ B';
-            toBBtn.title = `Loop section from line ${activeLoopBounds.startIndex + 1} through line ${idx + 1}`;
+            toBBtn.textContent = 'Loop to here';
+            toBBtn.title = `Repeat section from line ${activeLoopBounds.startIndex + 1} through line ${idx + 1}`;
             toBBtn.addEventListener('click', (e) => {
               e.stopPropagation();
               this.extendLoopToLine(idx);
@@ -5315,7 +5702,7 @@ export class ShadowLyricsOverlay {
           }
         }
 
-        if (this.callbacks.onSaveCustomTimings) {
+        if (this.editModeActive && this.callbacks.onSaveCustomTimings) {
           const editRowBtn = document.createElement('button');
           editRowBtn.type = 'button';
           editRowBtn.className = 'll-sync-btn';
@@ -5328,21 +5715,30 @@ export class ShadowLyricsOverlay {
           rightCluster.appendChild(editRowBtn);
         }
 
-        if (!this.editModeActive) {
+        const rowTrackKey = track?.cacheKey || track?.videoId || 'current';
+        const rowAnchor =
+          this.syncAnchorA && this.syncAnchorA.trackKey === rowTrackKey
+            ? this.syncAnchorA.point
+            : null;
+        if (
+          !this.editModeActive &&
+          (this.syncPanelOpen || track?.isTimingEstimated || Boolean(rowAnchor))
+        ) {
+          const canFixDriftHere = Boolean(
+            rowAnchor &&
+              this.callbacks.onSaveCustomTimings &&
+              Math.abs(line.startTimeMs - rowAnchor.lineStartMs) >= 15_000
+          );
           const syncBtn = document.createElement('button');
           syncBtn.type = 'button';
           syncBtn.className = 'll-sync-btn';
-          syncBtn.textContent = 'Sync here';
-          syncBtn.title = 'Lock this lyric line to the exact current playback time';
+          syncBtn.textContent = canFixDriftHere ? 'Fix drift here' : 'Match now';
+          syncBtn.title = canFixDriftHere
+            ? 'Auto-fix speed drift between Anchor 1 and this line'
+            : 'Align this lyric line to the current playback time (click a later line too to fix drift)';
           syncBtn.addEventListener('click', (e) => {
             e.stopPropagation();
-            const lockedOffsetMs = Math.round(line.startTimeMs - this.state.currentTimeMs);
-            this.callbacks.onUpdatePrefs({ offsetMs: lockedOffsetMs });
-            const sec = lockedOffsetMs / 1000;
-            const formatted = `${sec > 0 ? '+' : ''}${sec.toFixed(1)}s`;
-            this.showSyncFeedback(
-              `Synced to ${formatTimestamp(this.state.currentTimeMs)} · offset ${formatted} saved`
-            );
+            this.handleSmartSyncLine(idx, line);
           });
           rightCluster.appendChild(syncBtn);
         }
@@ -5383,10 +5779,31 @@ export class ShadowLyricsOverlay {
         rowKaraokeTarget.classList.add('ll-karaoke-target');
       }
 
-      this.bodyEl.appendChild(row);
+      trackEl.appendChild(row);
     });
 
-    if (interimText) {
+    this.updateInterimBox(interimText);
+
+    if (preserveScroll) {
+      this.bodyEl.scrollTop = prevScrollTop;
+      if (this.scrollRafId === null) {
+        this.scrollCurrentTop = this.bodyEl.scrollTop;
+      }
+    }
+  }
+
+  private updateInterimBox(interimText: string): boolean {
+    const parent = this.linesTrackEl ?? this.bodyEl;
+    if (!interimText) {
+      if (this.interimEl) {
+        this.interimEl.remove();
+        this.interimEl = null;
+        return true;
+      }
+      return false;
+    }
+
+    if (!this.interimEl) {
       const interimBox = document.createElement('div');
       interimBox.className = 'll-interim';
       const label = document.createElement('div');
@@ -5396,8 +5813,17 @@ export class ShadowLyricsOverlay {
       text.className = 'll-interim-text';
       text.textContent = interimText;
       interimBox.append(label, text);
-      this.bodyEl.appendChild(interimBox);
+      parent.appendChild(interimBox);
+      this.interimEl = interimBox;
+      return true;
     }
+
+    const textEl = this.interimEl.querySelector<HTMLDivElement>('.ll-interim-text');
+    if (textEl && textEl.textContent !== interimText) {
+      textEl.textContent = interimText;
+      return true;
+    }
+    return false;
   }
 
   private buildInlineLineEditor(line: AnnotatedLine, idx: number): HTMLDivElement {
@@ -5700,34 +6126,109 @@ export class ShadowLyricsOverlay {
     });
   }
 
+  private syncTrackFocalPadding(): void {
+    if (!this.linesTrackEl) return;
+    const h = this.bodyEl.clientHeight || 276;
+    const padTop = Math.max(44, Math.round(h * 0.32));
+    const padBottom = Math.max(96, Math.round(h * 0.54));
+    this.linesTrackEl.style.setProperty('--ll-track-pad-top', `${padTop}px`);
+    this.linesTrackEl.style.setProperty('--ll-track-pad-bottom', `${padBottom}px`);
+  }
+
   private cancelSmoothScroll(): void {
     if (this.scrollRafId !== null) {
       window.cancelAnimationFrame(this.scrollRafId);
       this.scrollRafId = null;
     }
+    this.scrollVelocity = 0;
+    this.scrollLastFrameTs = 0;
+    if (this.linesTrackEl) {
+      this.linesTrackEl.style.transform = '';
+    }
+    this.scrollCurrentTop = this.bodyEl.scrollTop;
   }
 
-  private animateBodyScrollTo(targetTop: number, durationMs: number): void {
-    this.cancelSmoothScroll();
+  private animateBodyScrollTo(targetTop: number, immediate = false): void {
     const maxScroll = Math.max(0, this.bodyEl.scrollHeight - this.bodyEl.clientHeight);
     const clampedTarget = Math.max(0, Math.min(maxScroll, targetTop));
-    const startTop = this.bodyEl.scrollTop;
-    const delta = clampedTarget - startTop;
-    if (Math.abs(delta) < 1) return;
 
-    const startTs = performance.now();
+    if (immediate) {
+      this.cancelSmoothScroll();
+      this.bodyEl.scrollTop = Math.round(clampedTarget);
+      this.scrollCurrentTop = this.bodyEl.scrollTop;
+      this.scrollTargetTop = this.scrollCurrentTop;
+      return;
+    }
+
+    if (this.scrollRafId === null) {
+      this.scrollCurrentTop = this.bodyEl.scrollTop;
+      this.scrollVelocity = 0;
+      this.scrollLastFrameTs = 0;
+    }
+
+    this.scrollTargetTop = clampedTarget;
+    this.scrollOmega = chooseLyricScrollOmega(clampedTarget - this.scrollCurrentTop);
+
+    if (
+      Math.abs(this.scrollTargetTop - this.scrollCurrentTop) < 0.5 &&
+      Math.abs(this.scrollVelocity) < 1.5
+    ) {
+      this.cancelSmoothScroll();
+      this.bodyEl.scrollTop = Math.round(clampedTarget);
+      this.scrollCurrentTop = this.bodyEl.scrollTop;
+      return;
+    }
+
+    if (this.scrollRafId !== null) {
+      // Keep the active spring running seamlessly with preserved momentum toward the new target
+      return;
+    }
+
     const step = (now: number) => {
-      const elapsed = now - startTs;
-      const t = Math.min(1, elapsed / durationMs);
-      // Smooth cubic ease-out: gentle landing with zero overshoot
-      const eased = 1 - Math.pow(1 - t, 3);
-      this.bodyEl.scrollTop = startTop + delta * eased;
-      if (t < 1) {
+      if (this.scrollLastFrameTs === 0) {
+        this.scrollLastFrameTs = now;
         this.scrollRafId = window.requestAnimationFrame(step);
-      } else {
-        this.scrollRafId = null;
+        return;
       }
+
+      const dtSec = (now - this.scrollLastFrameTs) / 1000;
+      this.scrollLastFrameTs = now;
+
+      const liveMax = Math.max(0, this.bodyEl.scrollHeight - this.bodyEl.clientHeight);
+      const next = stepCriticallyDampedSpring({
+        position: this.scrollCurrentTop,
+        velocity: this.scrollVelocity,
+        target: this.scrollTargetTop,
+        dtSec,
+        omega: this.scrollOmega,
+        minPos: 0,
+        maxPos: liveMax,
+      });
+
+      this.scrollCurrentTop = next.position;
+      this.scrollVelocity = next.velocity;
+
+      if (next.settled) {
+        this.scrollRafId = null;
+        this.scrollLastFrameTs = 0;
+        this.bodyEl.scrollTop = Math.round(next.position);
+        if (this.linesTrackEl) {
+          this.linesTrackEl.style.transform = '';
+        }
+        return;
+      }
+
+      const intTop = Math.floor(next.position);
+      const subPx = next.position - intTop;
+      this.bodyEl.scrollTop = intTop;
+      if (this.linesTrackEl) {
+        this.linesTrackEl.style.transform =
+          subPx > 0.001 ? `translate3d(0, ${(-subPx).toFixed(3)}px, 0)` : '';
+      }
+
+      this.scrollRafId = window.requestAnimationFrame(step);
     };
+
     this.scrollRafId = window.requestAnimationFrame(step);
   }
 
@@ -5736,44 +6237,33 @@ export class ShadowLyricsOverlay {
     hasInterim: boolean,
     isImmediateRebuild = false
   ): void {
+    this.syncTrackFocalPadding();
+
     if (hasInterim) {
-      this.cancelSmoothScroll();
-      this.bodyEl.scrollTop = this.bodyEl.scrollHeight;
+      if (!isImmediateRebuild && Date.now() < this.userManualScrollUntil) {
+        return;
+      }
+      const bottomTarget = Math.max(0, this.bodyEl.scrollHeight - this.bodyEl.clientHeight);
+      this.animateBodyScrollTo(bottomTarget, isImmediateRebuild);
       return;
     }
+
     if (activeIndex < 0) return;
     if (!isImmediateRebuild && Date.now() < this.userManualScrollUntil) {
       return;
     }
+
     const activeEl = this.bodyEl.querySelector<HTMLDivElement>(
       `.ll-line[data-index="${activeIndex}"]`
     );
     if (!activeEl) return;
 
-    const transitionStyle = this.state.prefs.transitionStyle ?? 'glide';
-    const anchorRatio = transitionStyle === 'glide' ? 0.34 : 0.36;
-    const targetTop = Math.max(0, activeEl.offsetTop - this.bodyEl.clientHeight * anchorRatio);
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const trackOffsetTop = this.linesTrackEl ? this.linesTrackEl.offsetTop : 0;
+    const lineCenterY = trackOffsetTop + activeEl.offsetTop + activeEl.offsetHeight * 0.5;
+    const anchorRatio = 0.38;
+    const targetTop = Math.max(0, lineCenterY - this.bodyEl.clientHeight * anchorRatio);
 
-    if (transitionStyle === 'glide' && !prefersReduced) {
-      const distance = Math.abs(targetTop - this.bodyEl.scrollTop);
-      if (isImmediateRebuild || distance > 900) {
-        this.animateBodyScrollTo(targetTop, 220);
-      } else {
-        const duration = Math.min(460, Math.max(260, 240 + Math.sqrt(distance) * 14));
-        this.animateBodyScrollTo(targetTop, duration);
-      }
-      return;
-    }
-
-    this.cancelSmoothScroll();
-    this.bodyEl.scrollTo({
-      top: targetTop,
-      behavior: prefersReduced || isImmediateRebuild ? 'auto' : 'smooth',
-    });
+    this.animateBodyScrollTo(targetTop, isImmediateRebuild);
   }
 
   attachToMountTarget(nextTarget: HTMLElement): void {

@@ -140,9 +140,10 @@ export async function searchLrclibManualInExtension(params: {
   duration?: number;
   lrclibOnly?: boolean;
 }): Promise<LrclibTrack[]> {
+  const lrclibOnly = params.lrclibOnly ?? true;
   const [lrclibList, secondaryList] = await Promise.all([
     searchLrclibQuery(params.query),
-    params.lrclibOnly
+    lrclibOnly
       ? Promise.resolve<LrclibTrack[]>([])
       : searchSecondarySyncedProviders([params.query], params.duration),
   ]);
@@ -173,6 +174,7 @@ export async function fetchLrclibInExtension(params: {
   customArrangementReason?: string;
   trace: string[];
 }> {
+  const lrclibOnly = params.lrclibOnly ?? true;
   const rawTitle = params.rawTitle || params.query || params.trackName || '';
   const descriptionText = params.descriptionText || '';
   const preferNative = isSubtitledForeignUpload(rawTitle, descriptionText);
@@ -308,9 +310,9 @@ export async function fetchLrclibInExtension(params: {
     allCandidates.push(...altFound);
   }
 
-  // 4. Multi-source synced LRC fallback (Kugou + NetEase Cloud Music over pure HTTPS)
+  // 4. Optional opt-in regional synced LRC fallback (Kugou + NetEase Cloud Music over HTTPS)
   if (
-    !params.lrclibOnly &&
+    !lrclibOnly &&
     !hasSyncedCloseMatch() &&
     (preferNative || nativeTitles.length > 0 || allCandidates.length === 0) &&
     (nativeTitles.length > 0 || secondaryQueries.length > 0)
@@ -396,7 +398,7 @@ export async function fetchLrclibInExtension(params: {
         for (const candidateQuery of queries.slice(0, 3)) {
           const [lrcFound, secFound] = await Promise.all([
             searchLrclibQuery(candidateQuery),
-            params.lrclibOnly
+            lrclibOnly
               ? Promise.resolve<LrclibTrack[]>([])
               : searchSecondarySyncedProviders([candidateQuery], params.duration),
           ]);

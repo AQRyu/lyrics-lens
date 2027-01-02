@@ -46,18 +46,24 @@ export default defineConfig({
           outfile: path.join(outDir, 'content.js'),
         });
 
-        // Copy static Manifest V3 assets & AudioWorklet processor
+        // Copy static Manifest V3 assets, icons & AudioWorklet processor
         const copies: Array<[string, string]> = [
           ['extension/manifest.json', 'manifest.json'],
           ['extension/popup.html', 'popup.html'],
           ['extension/offscreen.html', 'offscreen.html'],
+          ['extension/icons/icon16.png', 'icons/icon16.png'],
+          ['extension/icons/icon32.png', 'icons/icon32.png'],
+          ['extension/icons/icon48.png', 'icons/icon48.png'],
+          ['extension/icons/icon128.png', 'icons/icon128.png'],
           ['public/pcm-worklet.js', 'pcm-worklet.js'],
         ];
 
-        for (const [srcRel, destName] of copies) {
+        for (const [srcRel, destRel] of copies) {
           const src = path.resolve(rootDir, srcRel);
           if (fs.existsSync(src)) {
-            fs.copyFileSync(src, path.join(outDir, destName));
+            const dest = path.join(outDir, destRel);
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.copyFileSync(src, dest);
           }
         }
       },

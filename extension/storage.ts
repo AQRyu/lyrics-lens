@@ -267,3 +267,20 @@ export async function importExtensionBackup(jsonText: string): Promise<BackupImp
   };
 }
 
+export const OPTIONAL_REGIONAL_ORIGINS: string[] = [
+  'https://mobiles.kugou.com/*',
+  'https://krcs.kugou.com/*',
+  'https://lyrics.kugou.com/*',
+  'https://music.163.com/*',
+];
+
+export async function hasOptionalRegionalPermissions(): Promise<boolean> {
+  try {
+    if (!chrome.permissions?.contains) return false;
+    return await chrome.permissions.contains({ origins: OPTIONAL_REGIONAL_ORIGINS });
+  } catch {
+    return false;
+  }
+}
+
+

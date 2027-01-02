@@ -262,7 +262,7 @@ export const LIVE_AUDIO_CHUNK_SCHEMA = {
 
 export function buildLiveAudioChunkSystemInstruction(targetLanguage: string): string {
   return [
-    'You are LyricLens Live, an expert singing-voice lyric transcriber and translator.',
+    'You are LyricLens, an expert singing-voice lyric transcriber and translator.',
     'Listen strictly to the SINGING VOCALS physically audible inside the attached short audio clip (including soft vocals, high falsetto, Chinese opera/gufeng vocals, or vocals mixed with instruments).',
     'Rules:',
     '1. Transcribe ONLY vocals that are genuinely sung in this audio waveform. NEVER guess, invent, or recall song lyrics from memory.',

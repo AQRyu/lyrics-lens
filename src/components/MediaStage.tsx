@@ -131,7 +131,7 @@ export function MediaStage({
           type="text"
           value={youtubeUrlInput}
           onChange={(e) => onYoutubeUrlInputChange(e.target.value)}
-          placeholder="Paste any YouTube music video URL to test live lyrics overlay..."
+          placeholder="Paste any YouTube music video URL to preview LyricLens..."
           aria-label="YouTube video URL"
           className="h-8 flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
         />
@@ -141,7 +141,7 @@ export function MediaStage({
           className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs font-semibold text-[#0B0D11] transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
         >
           {isLoadingYouTube && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          Load YouTube Video
+          Load Video
         </button>
       </form>
 
@@ -328,10 +328,10 @@ export function MediaStage({
       <div className="mt-5">
         <div className="mb-3 flex items-baseline justify-between">
           <h3 className="font-display text-sm font-semibold text-slate-200">
-            Multilingual Sample Sessions
+            Sample Songs
           </h3>
           <span className="text-xs text-slate-400">
-            Playable studio audio · Synced LRC · Live Gemini annotation
+            Preview synced lyrics, pronunciation, and translation
           </span>
         </div>
 

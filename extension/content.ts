@@ -14,6 +14,7 @@ import {
 } from '../src/shared/localPronunciation.ts';
 import { isStaleNonNativeCachedTrack } from '../src/shared/lrcMatcher.ts';
 import { maskSecretText } from '../src/shared/secretMask.ts';
+import { parseIso8601DurationSec } from '../src/shared/timingSync.ts';
 import {
   DEFAULT_OVERLAY_PREFS,
   type AnnotatedLine,
@@ -376,7 +377,17 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
     );
   }
 
+  function isYouTubeAdPlaying(): boolean {
+    if (!window.location.hostname.includes('youtube.com')) return false;
+    return Boolean(
+      document.querySelector('.html5-video-player.ad-showing, .html5-video-player.ad-interrupting')
+    );
+  }
+
   function getActivePlaybackTimeMs(): number {
+    if (isYouTubeAdPlaying()) {
+      return lastLoopPlaybackMs;
+    }
     if (activeVideoEl && Number.isFinite(activeVideoEl.currentTime)) {
       return Math.round(activeVideoEl.currentTime * 1000);
     }
@@ -395,6 +406,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   }
 
   function getActivePlaybackPaused(): boolean {
+    if (isYouTubeAdPlaying()) return true;
     if (activeVideoEl) return activeVideoEl.paused;
     const host = window.location.hostname;
     if (host.includes('open.spotify.com')) {
@@ -414,7 +426,8 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   }
 
   function getActiveVideoDurationSec(): number | undefined {
-    if (activeVideoEl && Number.isFinite(activeVideoEl.duration) && activeVideoEl.duration > 5) {
+    const adPlaying = isYouTubeAdPlaying();
+    if (!adPlaying && activeVideoEl && Number.isFinite(activeVideoEl.duration) && activeVideoEl.duration > 5) {
       return Math.round(activeVideoEl.duration);
     }
     const host = window.location.hostname;
@@ -428,9 +441,15 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       const ms = parseClockTextToMs(dur?.textContent);
       if (ms && ms > 5000) return Math.round(ms / 1000);
     }
-    const durLabel = document.querySelector<HTMLElement>('.ytp-time-duration')?.textContent?.trim();
-    const ms = parseClockTextToMs(durLabel);
-    if (ms && ms > 5000) return Math.round(ms / 1000);
+    if (!adPlaying) {
+      const durLabel = document.querySelector<HTMLElement>('.ytp-time-duration')?.textContent?.trim();
+      const ms = parseClockTextToMs(durLabel);
+      if (ms && ms > 5000) return Math.round(ms / 1000);
+    }
+    // Safe fallback during YouTube ads or before player duration hydrates
+    const metaDur = document.querySelector<HTMLMetaElement>('meta[itemprop="duration"]')?.content;
+    const isoSec = parseIso8601DurationSec(metaDur);
+    if (isoSec) return isoSec;
     return undefined;
   }
 
@@ -465,6 +484,7 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
       track: activeTrack,
       lines,
       currentTimeMs,
+      videoDurationSec: getActiveVideoDurationSec(),
       playbackRate,
       interimText: mode === 'live' ? interimText : '',
       liveStatus,
@@ -1212,7 +1232,9 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
             'success',
             options?.reason === 'edit'
               ? `Saved inline lyric edit (${updatedLines.length} lines)`
-              : `Saved Tap-to-Sync timestamps (${updatedLines.length} lines)`
+              : options?.reason === 'drift-sync'
+                ? `Saved 2-point drift calibration (${updatedLines.length} lines)`
+                : `Saved Tap-to-Sync timestamps (${updatedLines.length} lines)`
           );
           renderOverlay();
         },
@@ -1324,7 +1346,10 @@ if (!window.__LYRICLENS_CONTENT_LOADED__) {
   window.addEventListener('popstate', handleSpaNavigation);
   spaNavTimerId = window.setInterval(handleSpaNavigation, 800);
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id) {
+      return false;
+    }
     switch (message?.type) {
       case 'LYRICLENS_PING':
         sendResponse({ ok: true });

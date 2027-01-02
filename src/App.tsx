@@ -62,9 +62,6 @@ import { ExtensionGuideView } from './components/ExtensionGuideView.tsx';
 
 type ActiveTab = 'studio' | 'transcript' | 'extension';
 
-const INITIAL_TEST_YOUTUBE_URL =
-  'https://www.youtube.com/watch?v=mox25jqFzAQ';
-
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
   const [mode, setMode] = useState<PipelineMode>('lrc');
@@ -72,7 +69,7 @@ export default function App() {
   // Media playback state
   const [activeSample, setActiveSample] = useState<SampleTrack | null>(null);
   const [activeYouTube, setActiveYouTube] = useState<ActiveYouTubeVideo | null>(null);
-  const [youtubeUrlInput, setYoutubeUrlInput] = useState(INITIAL_TEST_YOUTUBE_URL);
+  const [youtubeUrlInput, setYoutubeUrlInput] = useState('');
   const [isLoadingYouTube, setIsLoadingYouTube] = useState(false);
   const [uploadedMedia, setUploadedMedia] = useState<{
     url: string;
@@ -794,7 +791,7 @@ export default function App() {
           query: cleaned.query,
           rawTitle: resolvedTitle || videoId,
           videoId,
-          lrclibOnly: Boolean(prefs.lrclibOnly),
+          lrclibOnly: prefs.lrclibOnly ?? true,
         });
 
         if (Array.isArray(trace)) {
@@ -1006,13 +1003,7 @@ export default function App() {
     ]
   );
 
-  // Auto-load the user's requested YouTube test video on initial mount
   const initialBootRef = useRef(false);
-  useEffect(() => {
-    if (initialBootRef.current) return;
-    initialBootRef.current = true;
-    void handleLoadYouTubeUrl(INITIAL_TEST_YOUTUBE_URL);
-  }, [handleLoadYouTubeUrl]);
 
   const handleUpdatePrefs = useCallback(
     (partial: Partial<OverlayPreferences>) => {
@@ -1188,6 +1179,15 @@ export default function App() {
     ]
   );
 
+  // Boot cleanly onto the first original built-in sample track (no third-party media hardcoded)
+  useEffect(() => {
+    if (initialBootRef.current) return;
+    initialBootRef.current = true;
+    if (SAMPLE_TRACKS[0]) {
+      handleSelectSample(SAMPLE_TRACKS[0]);
+    }
+  }, [handleSelectSample]);
+
   const handleUploadLocalMedia = useCallback(
     (file: File) => {
       const el = getActiveMediaElement();
@@ -1236,7 +1236,7 @@ export default function App() {
         query: cleaned.query,
         rawTitle: titleInput,
         videoId: activeYouTube?.videoId,
-        lrclibOnly: Boolean(prefs.lrclibOnly),
+        lrclibOnly: prefs.lrclibOnly ?? true,
       });
 
       if (Array.isArray(trace)) {
@@ -1408,7 +1408,7 @@ export default function App() {
   const handleSaveCustomTimings = useCallback(
     (
       updatedLines: AnnotatedLine[],
-      options?: { resetOffset?: boolean; reason?: 'tap-sync' | 'edit' }
+      options?: { resetOffset?: boolean; reason?: 'tap-sync' | 'edit' | 'drift-sync' }
     ) => {
       if (!activeTrack) return;
       const shouldResetOffset = options?.resetOffset !== false;
@@ -1432,7 +1432,9 @@ export default function App() {
       notify(
         options?.reason === 'edit'
           ? `Saved lyric edits for "${updatedTrack.title}"`
-          : `Saved custom Tap-to-Sync timings for "${updatedTrack.title}"`
+          : options?.reason === 'drift-sync'
+            ? `Saved 2-point drift calibration for "${updatedTrack.title}"`
+            : `Saved custom Tap-to-Sync timings for "${updatedTrack.title}"`
       );
     },
     [activeTrack, prefs.offsetMs, handleUpdatePrefs, notify]
@@ -1524,6 +1526,7 @@ export default function App() {
       track: liveVirtualTrack,
       lines: overlayLines,
       currentTimeMs,
+      videoDurationSec: durationMs > 5000 ? Math.round(durationMs / 1000) : undefined,
       playbackRate,
       interimText: mode === 'live' ? liveState.interimText : '',
       liveStatus: liveState.status,
@@ -1550,6 +1553,7 @@ export default function App() {
       liveVirtualTrack,
       overlayLines,
       currentTimeMs,
+      durationMs,
       playbackRate,
       liveState.interimText,
       liveState.status,
@@ -1612,7 +1616,7 @@ export default function App() {
         const results = await searchLrclib(
           query,
           durationMs > 0 ? Math.round(durationMs / 1000) : undefined,
-          Boolean(prefs.lrclibOnly)
+          prefs.lrclibOnly ?? true
         );
         setLrcResults(results);
         return results;
@@ -1697,8 +1701,8 @@ export default function App() {
           <nav className="flex items-center gap-7 text-sm font-medium">
             {(
               [
-                ['studio', 'Studio Preview'],
-                ['transcript', 'Transcript & Cache'],
+                ['studio', 'Studio'],
+                ['transcript', 'Saved Lyrics'],
                 ['extension', 'Chrome Extension'],
               ] as const
             ).map(([id, label]) => (
@@ -1808,7 +1812,7 @@ export default function App() {
                 onAutoFetchNewSongsChange={(enabled) =>
                   handleUpdatePrefs({ autoFetchNewSongs: enabled })
                 }
-                lrclibOnly={Boolean(prefs.lrclibOnly)}
+                lrclibOnly={prefs.lrclibOnly ?? true}
                 onLrclibOnlyChange={(enabled) =>
                   handleUpdatePrefs({ lrclibOnly: enabled })
                 }

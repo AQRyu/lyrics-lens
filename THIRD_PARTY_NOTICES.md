@@ -30,6 +30,7 @@ All direct dependencies used by LyricLens are distributed under permissive OSI-a
 | **typescript** | Apache-2.0 | Microsoft Corporation | https://github.com/microsoft/TypeScript |
 | **esbuild** | MIT | Evan Wallace | https://github.com/evanw/esbuild |
 | **tsx** | MIT | Hiroki Osame (privatenumber) | https://github.com/privatenumber/tsx |
+| **vitest** | MIT | Anthony Fu, Vladimir Sheremet & Vitest Contributors | https://github.com/vitest-dev/vitest |
 | **autoprefixer** | MIT | Andrey Sitnik | https://github.com/postcss/autoprefixer |
 
 *(Full license texts for every transitive dependency are included in `node_modules/<package>/LICENSE` upon installation.)*
@@ -52,8 +53,8 @@ LyricLens does **not** bundle, host, or redistribute any third-party lyrics data
 
 - **LRCLIB** (`https://lrclib.net`) — Open-source synced lyrics API created by [tranxuanthang](https://github.com/tranxuanthang/lrclib) (MIT License). LyricLens identifies itself via a descriptive `User-Agent` header in accordance with LRCLIB guidelines.
 - **Google Gemini API** (`https://ai.google.dev`) — Used with the user's own Bring-Your-Own-Key (`GEMINI_API_KEY`) for multilingual pronunciation, translation, word breakdown, live audio transcription, and multimodal video transcription. Use is governed by the [Google Gemini API Terms of Service](https://ai.google.dev/gemini-api/terms).
-- **YouTube IFrame Player API & oEmbed** — Used in the Web Studio to embed and retrieve public video metadata in compliance with YouTube's embed player guidelines.
-- **Optional Regional Lyrics Providers (Kugou / NetEase Cloud Music)** — Queried on demand as optional fallbacks when LRCLIB does not contain a native-language CJK match. Users are responsible for ensuring their usage complies with each provider's Terms of Service and applicable local laws.
+- **YouTube IFrame Player API & oEmbed** — Used in the Web Studio strictly via YouTube's official embed player and official oEmbed endpoint to retrieve public video metadata in compliance with YouTube's embed guidelines (no HTML page scraping).
+- **Optional Opt-In Regional Lyrics Providers (Kugou / NetEase Cloud Music)** — Disabled by default (**Privacy: LRCLIB only** is enabled by default). Only queried if a user explicitly opts in via settings when LRCLIB lacks a native-language CJK match; users are responsible for ensuring their usage complies with each provider's Terms of Service and applicable local laws.
 
 ---
 

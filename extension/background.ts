@@ -9,7 +9,11 @@ import {
   testExtensionApiKey,
   transcribeYouTubeVideoInExtension,
 } from './geminiExtensionClient.ts';
-import { getExtensionApiKey, getExtensionOverlayPrefs } from './storage.ts';
+import {
+  getExtensionApiKey,
+  getExtensionOverlayPrefs,
+  hasOptionalRegionalPermissions,
+} from './storage.ts';
 
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 let activeLiveTabId: number | null = null;
@@ -167,9 +171,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'LYRICLENS_LOOKUP_LRC': {
-        const [apiKey, storedPrefs] = await Promise.all([
+        const [apiKey, storedPrefs, regionalGranted] = await Promise.all([
           getExtensionApiKey(),
           getExtensionOverlayPrefs(),
+          hasOptionalRegionalPermissions(),
         ]);
         const result = await fetchLrclibInExtension({
           trackName: message.trackName,
@@ -180,7 +185,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           descriptionText: message.descriptionText,
           videoId: message.videoId,
           apiKey: apiKey || undefined,
-          lrclibOnly: Boolean(storedPrefs.lrclibOnly),
+          lrclibOnly: (storedPrefs.lrclibOnly ?? true) || !regionalGranted,
         });
         return { ok: true, ...result };
       }
@@ -200,11 +205,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'LYRICLENS_SEARCH_LRC_MANUAL': {
-        const storedPrefs = await getExtensionOverlayPrefs();
+        const [storedPrefs, regionalGranted] = await Promise.all([
+          getExtensionOverlayPrefs(),
+          hasOptionalRegionalPermissions(),
+        ]);
         const results = await searchLrclibManualInExtension({
           query: String(message.query || ''),
           duration: typeof message.duration === 'number' ? message.duration : undefined,
-          lrclibOnly: Boolean(storedPrefs.lrclibOnly),
+          lrclibOnly: (storedPrefs.lrclibOnly ?? true) || !regionalGranted,
         });
         return { ok: true, results };
       }

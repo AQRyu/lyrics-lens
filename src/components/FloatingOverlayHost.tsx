@@ -14,8 +14,8 @@ interface FloatingOverlayHostProps {
 
 /**
  * Mounts the exact same Shadow DOM frosted-glass overlay used by Chrome MV3 content.ts
- * directly inside the Web Preview Studio media stage so CSS encapsulation and interactions
- * can be verified live inside AI Studio.
+ * directly inside the Web Studio media stage so CSS encapsulation and interactions
+ * stay identical across both surfaces.
  */
 export function FloatingOverlayHost({
   state,

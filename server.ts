@@ -52,7 +52,7 @@ function getApiKey(): string {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Add it in Google AI Studio Settings > Secrets.'
+      'GEMINI_API_KEY is not configured. Set GEMINI_API_KEY in your .env file or server environment variables.'
     );
   }
   return key;
@@ -166,7 +166,7 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
     return {
       status: 403,
-      message: 'Gemini API key was rejected. Check your key in Settings > Secrets.',
+      message: 'Gemini API key was rejected. Check your GEMINI_API_KEY environment variable.',
     };
   }
   if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429') || rawMessage.includes('Rate limit')) {
@@ -257,49 +257,21 @@ function createRateLimiter(options: { windowMs: number; max: number }) {
 }
 
 /**
- * Extracts native-script (Chinese / Japanese / Korean) song title candidates from a YouTube video's
- * public description line (e.g. "[Vietsub + Pinyin] ... / 我借人间二两墨 - L (桃籽), 周林枫")
- * at zero API cost before falling back to Gemini title resolution.
+ * Fetches official public title metadata via YouTube's oEmbed endpoint (no HTML scraping).
  */
-async function extractNativeQueriesFromYouTube(videoId: string): Promise<{
-  queries: string[];
-  originalTitle?: string;
-  originalArtist?: string;
-  nativePairs: Array<[string, string]>;
-  descriptionText?: string;
-  durationSec?: number;
-}> {
-  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return { queries: [], nativePairs: [] };
+async function fetchOfficialYouTubeOembedTitle(videoId: string): Promise<string> {
+  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return '';
   try {
-    const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-      signal: AbortSignal.timeout(4500),
-    });
-    if (!res.ok) return { queries: [], nativePairs: [] };
-    const html = await res.text();
-
-    let durationSec: number | undefined;
-    const lenMatch = html.match(/"lengthSeconds":"(\d+)"/);
-    if (lenMatch) {
-      const parsedLen = Number(lenMatch[1]);
-      if (Number.isFinite(parsedLen) && parsedLen > 0) durationSec = parsedLen;
-    }
-
-    const descMatch = html.match(/"attributedDescription":\{"content":"((?:[^"\\]|\\.)*)"/);
-    if (!descMatch) return { queries: [], nativePairs: [], durationSec };
-    const fullDesc = JSON.parse(`"${descMatch[1]}"`) as string;
-    const extracted = extractNativeQueriesFromText(fullDesc);
-
-    return {
-      ...extracted,
-      descriptionText: fullDesc.slice(0, 800),
-      durationSec,
-    };
+    const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    if (!res.ok) return '';
+    const data = (await res.json()) as { title?: string };
+    return typeof data.title === 'string' ? data.title.trim() : '';
   } catch {
-    return { queries: [], nativePairs: [] };
+    return '';
   }
 }
 
@@ -472,9 +444,10 @@ async function startServer() {
       durationSec = undefined;
     }
     const queryFallback = sanitizeShortText(req.query.q, 240);
-    const rawTitle = sanitizeShortText(req.query.raw_title, 280) || queryFallback || trackName;
+    let rawTitle = sanitizeShortText(req.query.raw_title, 280) || queryFallback || trackName;
     const videoId = sanitizeShortText(req.query.video_id, 32);
-    const lrclibOnly = req.query.lrclib_only === '1' || req.query.lrclib_only === 'true';
+    // Privacy-first default: query LRCLIB only unless the caller explicitly opts into regional fallbacks
+    const lrclibOnly = req.query.lrclib_only !== '0' && req.query.lrclib_only !== 'false';
 
     if (!trackName && !queryFallback) {
       res.status(400).json({ error: 'Provide track_name or q query parameter.' });
@@ -488,46 +461,23 @@ async function startServer() {
       const nativePairs: Array<[string, string]> = [];
       const secondaryQueries: string[] = [];
       const trace: string[] = [];
-      let descriptionText = '';
+      const descriptionText = '';
       let resolvedMeta: {
         originalTitle: string;
         originalArtist: string;
         matchedQuery: string;
       } | null = null;
 
-      // 1. Extract native cues + real video lengthSeconds from YouTube page at zero quota
-      if (videoId) {
-        const ytNative = await extractNativeQueriesFromYouTube(videoId);
-        if (ytNative.descriptionText) descriptionText = ytNative.descriptionText;
-        if (!durationSec && ytNative.durationSec) durationSec = ytNative.durationSec;
-        if (ytNative.originalTitle) nativeTitles.push(ytNative.originalTitle);
-        if (ytNative.originalArtist) nativeArtists.push(ytNative.originalArtist);
-        nativePairs.push(...ytNative.nativePairs);
-        secondaryQueries.push(...ytNative.queries);
-        if (ytNative.queries.length > 0) {
-          trace.push(`YT page cues: ${ytNative.queries.slice(0, 3).join(' | ')}`);
-        }
-
-        for (const q of ytNative.queries.slice(0, 4)) {
-          const found = await queryLrclibSearch(q);
-          if (found.length > 0) {
-            allCandidates.push(...found);
-            if (!resolvedMeta && found.some((t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics))) {
-              resolvedMeta = {
-                originalTitle: ytNative.originalTitle || found[0].trackName,
-                originalArtist: ytNative.originalArtist || found[0].artistName,
-                matchedQuery: q,
-              };
-            }
-            const nativeSyncedCount = allCandidates.filter(
-              (t) => t.syncedLyrics && hasNativeAsianScript(t.syncedLyrics)
-            ).length;
-            if (nativeSyncedCount >= 4) break;
-          }
+      // 1. If rawTitle is missing for a YouTube videoId, fetch title via official YouTube oEmbed (no HTML scraping)
+      if (videoId && !rawTitle) {
+        const oembedTitle = await fetchOfficialYouTubeOembedTitle(videoId);
+        if (oembedTitle) {
+          rawTitle = sanitizeShortText(oembedTitle, 280);
+          trace.push(`YouTube oEmbed title: ${rawTitle}`);
         }
       }
 
-      // Also extract native cues directly from rawTitle if present
+      // Extract native cues directly from rawTitle if present
       const titleExtracted = extractNativeQueriesFromText(rawTitle);
       if (titleExtracted.originalTitle) nativeTitles.push(titleExtracted.originalTitle);
       if (titleExtracted.originalArtist) nativeArtists.push(titleExtracted.originalArtist);
@@ -686,9 +636,7 @@ async function startServer() {
         (allCandidates.length === 0 || (preferNative && !hasNativeSyncedYet()));
 
       if (needsGeminiResolve) {
-        const resolved = await resolveLocalizedTitleWithGemini(
-          descriptionText ? `${rawTitle}\n\n${descriptionText.slice(0, 360)}` : rawTitle
-        );
+        const resolved = await resolveLocalizedTitleWithGemini(rawTitle);
         if (resolved) {
           if (resolved.originalTitle) nativeTitles.push(resolved.originalTitle);
           if (resolved.originalArtist) nativeArtists.push(resolved.originalArtist);
@@ -766,7 +714,7 @@ async function startServer() {
   app.get('/api/lrclib/search', async (req, res) => {
     const q = sanitizeShortText(req.query.q, 220);
     const durationSec = req.query.duration ? Number(req.query.duration) : undefined;
-    const lrclibOnly = req.query.lrclib_only === '1' || req.query.lrclib_only === 'true';
+    const lrclibOnly = req.query.lrclib_only !== '0' && req.query.lrclib_only !== 'false';
     if (!q) {
       res.status(400).json({ error: 'Search query q is required.' });
       return;
